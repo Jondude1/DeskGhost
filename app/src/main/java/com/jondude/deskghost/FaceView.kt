@@ -154,7 +154,7 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
     }
 
     private fun drawSnow(c: Canvas, W: Float, H: Float) {
-        val t = System.currentTimeMillis() / 1000f
+        val t = (System.currentTimeMillis() % 10_000_000L) / 1000f
         for (fl in flakes) {
             val y = ((fl[1] + t * 0.03f * fl[2]) % 1f) * H
             val x = (fl[0] * W + kotlin.math.sin(t * 0.8f + fl[0] * 20) * W * 0.01f)
