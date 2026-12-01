@@ -23,6 +23,14 @@ class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, priv
     @Volatile private var paused = false
     private var thread: Thread? = null
     private var spotter: KeywordSpotter? = null
+    @Volatile private var gain = 1.0
+
+    companion object {
+        /** Speech level the spotter hears best at (16-bit RMS). */
+        const val TARGET_RMS = 3500.0
+        /** Never amplify more than this, so room hiss doesn't become words. */
+        const val MAX_GAIN = 6.0
+    }
 
     fun start() {
         if (running) return
@@ -44,7 +52,7 @@ class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, priv
                     ),
                     tokens = "kws/tokens.txt", numThreads = 1, modelType = "zipformer2"
                 ),
-                keywordsFile = "kws/keywords.txt", keywordsScore = 1.0f, keywordsThreshold = 0.1f, numTrailingBlanks = 1
+                keywordsFile = "kws/keywords.txt", keywordsScore = 2.0f, keywordsThreshold = 0.06f, numTrailingBlanks = 1
             )
         ).also { spotter = it }
     } catch (e: Throwable) {
@@ -75,8 +83,18 @@ class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, priv
                     if (n <= 0) { nap(50); continue }
                     var sum = 0.0
                     for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
-                    onLevel(sqrt(sum / n))
-                    stream.acceptWaveform(FloatArray(n) { buf[it] / 32768f }, 16000)
+                    val rms = sqrt(sum / n)
+                    onLevel(rms)
+                    // Automatic gain: the mic sits muffled at the top of the box, so lift quiet speech toward a
+                    // steady level before the spotter hears it. Gain moves slowly and never clips.
+                    if (rms > 30) {
+                        val want = (TARGET_RMS / rms).coerceIn(1.0, MAX_GAIN)
+                        gain += (want - gain) * (if (want < gain) 0.5 else 0.05)
+                    }
+                    var peak = 1.0
+                    for (i in 0 until n) peak = maxOf(peak, kotlin.math.abs(buf[i].toDouble()))
+                    val g = minOf(gain, 32000.0 / peak).toFloat()
+                    stream.acceptWaveform(FloatArray(n) { buf[it] * g / 32768f }, 16000)
                     while (kws.isReady(stream)) {
                         kws.decode(stream)
                         if (kws.getResult(stream).keyword.isNotBlank()) { kws.reset(stream); heard = true }

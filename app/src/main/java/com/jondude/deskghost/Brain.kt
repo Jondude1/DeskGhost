@@ -4,9 +4,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.util.concurrent.Executors
-import java.util.concurrent.Future
-import java.util.concurrent.TimeUnit
 
 /** What DeskGhost does with something Jon said. */
 sealed class Reply {
@@ -21,9 +18,8 @@ sealed class Reply {
 }
 
 /**
- * Local commands first (tricks, thanks, time, weather, nap, update), then the office fast node on Athena
- * for everything else. Memory and actions ("remember…", "tell Hermes…") go through the office node's Hermes
- * passthrough. The nodes hold the keys server-side, so this app holds none.
+ * Local commands first (tricks, thanks, time, weather, nap, update), then Hermes for everything else,
+ * through the passthrough on Athena that holds the key server-side, so this app holds none.
  */
 object Brain {
     private const val SYSTEM = "You are Atlas, speaking through DeskGhost, a pair of animated eyes on Jon's office desk. " +
@@ -76,29 +72,26 @@ object Brain {
         return Regex("\\b(remember|remind me|hermes|note that|add to my|tell jenna|send|text|turn (on|off)|lights?)\\b").containsMatchIn(t)
     }
 
-    /** Off the main thread. Returns the reply text, or a short honest failure. */
+    /** Off the main thread. Everything goes to Hermes through Athena's passthrough. */
     fun ask(text: String): Reply.Card {
-        val node = OfficeNode.base() ?: return Reply.Card("Can't reach Athena", "I couldn't find the office node. Is Athena on?")
-        val hermes = wantsHermes(text)
-        val url = if (hermes) "$node/hermes/v1/chat/completions" else "$node/chat"
         val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", SYSTEM))
         history.forEach { (u, a) ->
             msgs.put(JSONObject().put("role", "user").put("content", u))
             msgs.put(JSONObject().put("role", "assistant").put("content", a))
         }
         msgs.put(JSONObject().put("role", "user").put("content", text))
-        val body = JSONObject().put("model", if (hermes) "hermes" else "office").put("messages", msgs).toString()
-        val res = Net.postJson(url, body, timeoutMs = if (hermes) 90_000 else 45_000)
+        val body = JSONObject().put("model", "hermes").put("messages", msgs).toString()
+        val res = Net.postJson("$HERMES/chat/completions", body, timeoutMs = 90_000, connectMs = 5000)
         if (res.code !in 200..299) {
-            if (res.code < 0) OfficeNode.forget()
-            return Reply.Card("Hmm", if (res.code < 0) "Athena didn't answer." else "The office node said ${res.code}.")
+            return Reply.Card("Can't reach Hermes",
+                if (res.code < 0) "Athena didn't answer. Is Tailscale on for this phone?" else "Hermes said ${res.code}.")
         }
         val raw = parse(res.body) ?: return Reply.Card("Hmm", "I got an answer I couldn't read.")
         val img = imageIn(res.body, raw)
         val answer = tidy(raw)
         history.addLast(text to answer)
         while (history.size > 4) history.removeFirst()
-        return Reply.Card(if (hermes) "Hermes" else "", answer, img)
+        return Reply.Card("", answer, img)
     }
 
     private val IMG = Regex("""https?://\S+?\.(?:png|jpe?g|webp|gif)(?:\?\S*)?""", RegexOption.IGNORE_CASE)
@@ -131,38 +124,5 @@ object Brain {
             ?: listOf("reply", "text", "content", "answer").firstNotNullOfOrNull { k -> o.optString(k).trim().takeIf { it.isNotEmpty() } }
     } catch (_: Exception) {
         body.trim().takeIf { it.isNotEmpty() && !it.startsWith("{") && !it.startsWith("<") }
-    }
-}
-
-/**
- * Finds the office fast node on Athena. There are two nodes, one for the car (8643) and one for the office;
- * the office one is on a port nearby. Each candidate's /health is checked at once: one that names itself
- * "office" wins; otherwise the first non-car node that answers. The pick is remembered until a call fails.
- */
-object OfficeNode {
-    private val pool = Executors.newFixedThreadPool(6)
-
-    fun base(): String? {
-        Prefs.officeNode.takeIf { it.isNotBlank() }?.let { return it }
-        return discover()?.also { Prefs.officeNode = it }
-    }
-
-    fun forget() { Prefs.officeNode = "" }
-
-    fun discover(): String? {
-        val jobs: List<Pair<Int, Future<Net.Res>>> = OFFICE_PORT_CANDIDATES.map { port ->
-            port to pool.submit<Net.Res> { Net.get("http://$ATHENA:$port/health", timeoutMs = 2500, connectMs = 1500) }
-        }
-        val answers = jobs.mapNotNull { (port, f) ->
-            val r = try { f.get(4, TimeUnit.SECONDS) } catch (_: Exception) { null }
-            if (r != null && r.code in 200..299) port to r.body else null
-        }
-        return pick(answers)?.let { "http://$ATHENA:$it" }
-    }
-
-    /** Pure choice, for tests: prefer a node calling itself office, never one calling itself car. */
-    fun pick(answers: List<Pair<Int, String>>): Int? {
-        answers.firstOrNull { Regex("office|desk", RegexOption.IGNORE_CASE).containsMatchIn(it.second) }?.let { return it.first }
-        return answers.firstOrNull { it.first != CAR_NODE_PORT && !Regex("\\bcar\\b", RegexOption.IGNORE_CASE).containsMatchIn(it.second) }?.first
     }
 }

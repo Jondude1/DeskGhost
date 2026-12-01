@@ -62,7 +62,6 @@ class MainActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
         main.post(dayLoop)
-        work.execute { OfficeNode.base() } // find the office node early
     }
 
     // ───────── UI ─────────
@@ -162,9 +161,8 @@ class MainActivity : Activity() {
     }
 
     private fun showInfo() {
-        val node = Prefs.officeNode.ifBlank { "not found yet" }
         val mirror = listOf("top-bottom", "left-right", "both", "off")[Prefs.mirror]
-        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Office node: $node\nEars: ${ears?.status ?: "off"}\nMirror: $mirror"))
+        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror"))
         checkUpdate(force = true, announce = true)
     }
 

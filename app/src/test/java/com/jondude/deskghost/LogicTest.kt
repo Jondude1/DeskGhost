@@ -83,13 +83,6 @@ class LogicTest {
         assertFalse(Brain.wantsHermes("how far is the moon"))
     }
 
-    @Test fun officeNodePick() {
-        assertEquals(8645, OfficeNode.pick(listOf(8643 to "{\"node\":\"car\"}", 8644 to "{\"ok\":true}", 8645 to "{\"node\":\"office\"}")))
-        assertEquals(8644, OfficeNode.pick(listOf(8643 to "ok", 8644 to "ok")))
-        assertNull(OfficeNode.pick(listOf(8643 to "ok")))
-        assertNull(OfficeNode.pick(emptyList()))
-    }
-
     @Test fun replyParsing() {
         assertEquals("hi", Brain.parse("{\"choices\":[{\"message\":{\"content\":\" hi \"}}]}"))
         assertEquals("yo", Brain.parse("{\"reply\":\"yo\"}"))
