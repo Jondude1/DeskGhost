@@ -36,6 +36,8 @@ class MainActivity : Activity() {
     private lateinit var root: FrameLayout
     private lateinit var panel: CardPanel
     private lateinit var status: TextView
+    /** True while the card on screen is the live listening/answer card for a conversation. */
+    private var talkCard = false
     /** Cards waiting their turn, so nothing gets cut off mid-read. */
     private val queue = ArrayDeque<Card>()
     private var ears: Ears? = null
@@ -117,6 +119,13 @@ class MainActivity : Activity() {
 
     /** Present a card: the eyes glance over, shrink and step aside, then the card slides in from the right. */
     private fun present(c: Card) {
+        if (talkCard && panel.visibility == View.VISIBLE) {
+            talkCard = false
+            panel.update(c)
+            main.removeCallbacks(dismissRunnable)
+            main.postDelayed(dismissRunnable, CardPanel.secondsFor(c) * 1000)
+            return
+        }
         if (panel.visibility == View.VISIBLE) { queue.addLast(c); return }
         hideStatus()
         val n = now()
@@ -131,6 +140,7 @@ class MainActivity : Activity() {
 
     /** Slide it out, then the eyes grow back, unless another card is waiting. */
     private fun dismissCard() {
+        talkCard = false
         main.removeCallbacks(dismissRunnable)
         panel.hide {
             val next = queue.removeFirstOrNull()
@@ -296,7 +306,13 @@ class MainActivity : Activity() {
         val n = now()
         engine.notice(n)
         engine.busy = Mood.LISTENING
-        showStatus("Listening…")
+        hideStatus()
+        // The eyes step aside right away and a big listening card comes in; it becomes the answer.
+        main.removeCallbacks(dismissRunnable)
+        queue.clear()
+        if (panel.visibility == View.VISIBLE) panel.update(Card("Listening", "Ask anything…"))
+        else { engine.glance(if (mirroredX()) -0.9f else 0.9f, 0f, n, 900); face.presenting = true; main.postDelayed({ panel.show(Card("Listening", "Ask anything…")) }, 200) }
+        talkCard = true
         main.postDelayed({ listen() }, 400)
     }
 
@@ -307,7 +323,7 @@ class MainActivity : Activity() {
         recognizer = r
         r.setRecognitionListener(object : RecognitionListener {
             override fun onPartialResults(b: Bundle?) {
-                b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { showStatus("“$it”") }
+                b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { panel.live("“$it”") }
             }
             override fun onResults(b: Bundle?) {
                 val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
@@ -331,7 +347,7 @@ class MainActivity : Activity() {
 
     private fun handle(text: String) {
         engine.busy = Mood.THINKING
-        showStatus("“$text”")
+        if (talkCard) panel.update(Card("Thinking…", "“$text”"))
         lastAsked = text
         work.execute {
             val reply = Brain.local(text) ?: Brain.ask(text)
@@ -347,21 +363,27 @@ class MainActivity : Activity() {
         val n = now()
         when (reply) {
             is Reply.Card -> { doneTalking(); present(Card(reply.title, reply.body, img, lastAsked)) }
-            is Reply.DoTrick -> { doneTalking(); hideStatus(); engine.perform(reply.trick, n) }
-            Reply.Cheer -> { doneTalking(); hideStatus(); engine.cheer(n) }
-            Reply.Flip -> { doneTalking(); hideStatus(); Prefs.mirror = (Prefs.mirror + 1) % 4; applyMirror()
+            is Reply.DoTrick -> { doneTalking(); closeTalk(); main.postDelayed({ engine.perform(reply.trick, now()) }, 500) }
+            Reply.Cheer -> { doneTalking(); closeTalk(); main.postDelayed({ engine.cheer(now()) }, 500) }
+            Reply.Cancel -> { doneTalking(); closeTalk() }
+            Reply.Flip -> { doneTalking(); closeTalk(); Prefs.mirror = (Prefs.mirror + 1) % 4; applyMirror()
                 present(Card("Mirror", listOf("Flipped top to bottom", "Flipped left to right", "Flipped both ways", "Not flipped")[Prefs.mirror] + ". Say “flip the screen” again to try the next way.")) }
             Reply.Nap -> { doneTalking(); napUntil = n + 30 * 60_000; awakeUntil = 0; done("", "Napping for half an hour. Say “Atlas” if you need me.", 6) }
-            Reply.WakeUp -> { doneTalking(); hideStatus(); napUntil = 0; awakeUntil = n + 30 * 60_000; engine.perform(Trick.STRETCH, n) }
-            Reply.Update -> { doneTalking(); if (pendingUpdate != null) startUpdate() else checkUpdate(force = true, announce = true) }
+            Reply.WakeUp -> { doneTalking(); closeTalk(); napUntil = 0; awakeUntil = n + 30 * 60_000; engine.perform(Trick.STRETCH, n) }
+            Reply.Update -> { doneTalking(); closeTalk(); if (pendingUpdate != null) startUpdate() else checkUpdate(force = true, announce = true) }
         }
     }
+
+    /** End the conversation card if nothing else is going to fill it. */
+    private fun closeTalk() { hideStatus(); if (talkCard) dismissCard() }
 
     private fun doneTalking() { engine.busy = null; ears?.resume() }
 
     private fun done(title: String, body: String, @Suppress("UNUSED_PARAMETER") seconds: Long) {
         doneTalking()
-        if (title.isBlank() && body.length < 40) { showStatus(body); main.postDelayed({ hideStatus() }, 3000) }
+        if (talkCard && panel.visibility == View.VISIBLE) {
+            panel.update(Card(title, body)); main.removeCallbacks(dismissRunnable); main.postDelayed(dismissRunnable, 3500); talkCard = false
+        } else if (title.isBlank() && body.length < 40) { showStatus(body); main.postDelayed({ hideStatus() }, 3000) }
         else showCard(title, body)
     }
 

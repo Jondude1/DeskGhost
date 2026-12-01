@@ -59,7 +59,17 @@ class CardPanel(ctx: Context) : FrameLayout(ctx) {
         addView(box, LayoutParams(-1, -1))
     }
 
-    fun show(c: Card) {
+    /** Swap what's on the card in place (listening → what was heard → the answer), with a soft crossfade. */
+    fun update(c: Card) {
+        if (visibility != View.VISIBLE) { show(c); return }
+        box.animate().cancel()
+        box.animate().alpha(0f).setDuration(120).withEndAction { fill(c); box.animate().alpha(1f).setDuration(180).start() }.start()
+    }
+
+    /** Live text while listening, without any animation. */
+    fun live(text: String) { body.text = text }
+
+    private fun fill(c: Card) {
         asked.text = if (c.asked.isBlank()) "" else "“${c.asked}”"
         asked.visibility = if (c.asked.isBlank()) View.GONE else View.VISIBLE
         title.text = c.title
@@ -70,7 +80,11 @@ class CardPanel(ctx: Context) : FrameLayout(ctx) {
         body.visibility = if (c.body.isBlank()) View.GONE else View.VISIBLE
         // With a picture, the text gets less room; without, it fills the card.
         (body.layoutParams as LinearLayout.LayoutParams).weight = if (c.image == null) 1f else 0.5f
+    }
 
+    fun show(c: Card) {
+        fill(c)
+        box.alpha = 1f
         val off = offscreen()
         if (visibility != View.VISIBLE) { translationX = off; alpha = 1f; visibility = View.VISIBLE }
         animate().cancel()

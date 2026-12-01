@@ -116,6 +116,8 @@ class LogicTest {
         assertNull(Brain.imageIn("{}", "no pictures here"))
         assertEquals(Reply.Flip, Brain.local("flip the screen"))
         assertNull(Brain.local("flip a coin for me please"))
+        assertEquals(Reply.Cancel, Brain.local("never mind"))
+        assertEquals(Reply.Cancel, Brain.local("Cancel."))
     }
 
     @Test fun cardsStayFiveToTenSeconds() {

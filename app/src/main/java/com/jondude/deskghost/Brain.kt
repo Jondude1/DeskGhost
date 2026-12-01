@@ -17,6 +17,7 @@ sealed class Reply {
     object WakeUp : Reply()
     object Update : Reply()
     object Flip : Reply()
+    object Cancel : Reply()
 }
 
 /**
@@ -38,6 +39,7 @@ object Brain {
         fun has(vararg w: String) = w.any { Regex("\\b" + Regex.escape(it) + "\\b").containsMatchIn(t) }
         return when {
             t.isBlank() -> null
+            t in setOf("cancel", "never mind", "nevermind", "dismiss", "stop", "nothing", "forget it") -> Reply.Cancel
             has("wink") -> Reply.DoTrick(Trick.WINK)
             has("dizzy", "spiral", "spin") -> Reply.DoTrick(Trick.SPIRAL)
             has("cross your eyes", "cross eyed", "cross eyes", "crosseyed") -> Reply.DoTrick(Trick.CROSS)
