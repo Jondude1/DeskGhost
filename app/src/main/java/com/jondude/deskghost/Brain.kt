@@ -94,7 +94,48 @@ object Brain {
         return Regex("\\b(remember|remind me|hermes|note that|add to my|tell jenna|send|text|turn (on|off)|lights?)\\b").containsMatchIn(t)
     }
 
-    /** Off the main thread. Everything goes to Hermes through Athena's passthrough. */
+    /** Which brain answered last, for the info card. */
+    @Volatile var lastRoute = "Hermes"
+    @Volatile private var hermesDownAt = 0L
+
+    /**
+     * Hermes through Athena first. If Athena can't be reached (a power cut at home, the tailnet down) and a backup
+     * key has been saved on this device, the same question goes straight to Claude over the internet.
+     * While Hermes is known to be down it goes straight there for two minutes instead of waiting on it each time.
+     */
+    private fun complete(msgs: JSONArray, timeoutMs: Int): Net.Res {
+        val key = Prefs.claudeKey
+        val skipHermes = key.isNotBlank() && System.currentTimeMillis() - hermesDownAt < 120_000
+        if (!skipHermes) {
+            val r = Net.postJson("$HERMES/chat/completions", JSONObject().put("model", "hermes").put("messages", msgs).toString(), timeoutMs, 4000)
+            if (r.code in 200..299) { lastRoute = "Hermes"; hermesDownAt = 0; return r }
+            if (key.isBlank()) return r
+            hermesDownAt = System.currentTimeMillis()
+        }
+        val c = claude(msgs, key, timeoutMs)
+        if (c.code in 200..299) { lastRoute = "Claude (direct, Athena unreachable)"; return c }
+        lastRoute = "no brain reachable"
+        return c
+    }
+
+    /** Blocking. Anthropic's Messages API, answered in the same shape Hermes uses so the rest doesn't care. */
+    private fun claude(msgs: JSONArray, key: String, timeoutMs: Int): Net.Res {
+        val system = StringBuilder(); val chat = JSONArray()
+        for (i in 0 until msgs.length()) {
+            val m = msgs.getJSONObject(i)
+            if (m.getString("role") == "system") system.append(m.getString("content")).append("\n") else chat.put(m)
+        }
+        val body = JSONObject().put("model", "claude-haiku-5-5").put("max_tokens", 1500).put("system", system.toString().trim()).put("messages", chat)
+        val r = Net.postJson("https://api.anthropic.com/v1/messages", body.toString(), timeoutMs, 6000,
+            mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"))
+        if (r.code !in 200..299) return r
+        return try {
+            val text = JSONObject(r.body).getJSONArray("content").getJSONObject(0).getString("text")
+            Net.Res(200, JSONObject().put("choices", JSONArray().put(JSONObject().put("message", JSONObject().put("content", text)))).toString())
+        } catch (_: Exception) { Net.Res(-1, "unreadable") }
+    }
+
+    /** Off the main thread. Hermes through Athena's passthrough, or Claude directly as the backup. */
     /** [where] is a line of live context, e.g. "Jon is at his desk. It's 2:14 PM on Tuesday." */
     fun ask(text: String, where: String = ""): Reply.Card {
         val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", if (where.isBlank()) SYSTEM else "$SYSTEM\n\nRight now: $where"))
@@ -103,11 +144,11 @@ object Brain {
             msgs.put(JSONObject().put("role", "assistant").put("content", a))
         }
         msgs.put(JSONObject().put("role", "user").put("content", text))
-        val body = JSONObject().put("model", "hermes").put("messages", msgs).toString()
-        val res = Net.postJson("$HERMES/chat/completions", body, timeoutMs = 90_000, connectMs = 5000)
+        val res = complete(msgs, 90_000)
         if (res.code !in 200..299) {
             return Reply.Card("Can't reach Hermes",
-                if (res.code < 0) "Athena didn't answer. Is Tailscale on for this phone?" else "Hermes said ${res.code}.")
+                if (Prefs.claudeKey.isBlank()) (if (res.code < 0) "Athena didn't answer. Is Tailscale on for this phone?" else "Hermes said ${res.code}.")
+                else "Neither Athena nor Claude answered. Is there any internet?")
         }
         val raw = parse(res.body) ?: return Reply.Card("Hmm", "I got an answer I couldn't read.")
         val img = imageIn(res.body, raw)
@@ -151,7 +192,7 @@ object Brain {
         val msgs = JSONArray()
             .put(JSONObject().put("role", "system").put("content", "$MOMENT_SYSTEM\n\nRight now: $where"))
             .put(JSONObject().put("role", "user").put("content", ask))
-        val res = Net.postJson("$HERMES/chat/completions", JSONObject().put("model", "hermes").put("messages", msgs).toString(), timeoutMs = 120_000, connectMs = 5000)
+        val res = complete(msgs, 120_000)
         if (res.code !in 200..299) return null
         val o = Moments.jsonIn(parse(res.body) ?: return null) ?: return null
         val title = tidy(o.optString("title")).take(60)
@@ -186,7 +227,7 @@ object Brain {
         val msgs = JSONArray()
             .put(JSONObject().put("role", "system").put("content", "$MOMENT_SYSTEM\n\nRight now: $where"))
             .put(JSONObject().put("role", "user").put("content", ask))
-        val res = Net.postJson("$HERMES/chat/completions", JSONObject().put("model", "hermes").put("messages", msgs).toString(), timeoutMs = 120_000, connectMs = 5000)
+        val res = complete(msgs, 120_000)
         if (res.code !in 200..299) return null
         val o = Moments.jsonIn(parse(res.body) ?: return null) ?: return null
         val t = topic.ifBlank { tidy(o.optString("topic")).take(40) }.ifBlank { return null }

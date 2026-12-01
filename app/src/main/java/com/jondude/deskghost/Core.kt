@@ -52,6 +52,9 @@ object Prefs {
     var lastDream: String get() = str("last_dream"); set(v) = put("last_dream", v)
     var lastArrivalDate: String get() = str("last_arrival"); set(v) = put("last_arrival", v)
 
+    /** Backup: an Anthropic API key, pasted once on the device (never in the repo), for when Athena can't be reached. */
+    var claudeKey: String get() = str("claude_key"); set(v) = put("claude_key", v)
+
     var lastMorningCard: String
         get() = sp.getString("last_morning", "") ?: ""
         set(v) { sp.edit().putString("last_morning", v).apply() }

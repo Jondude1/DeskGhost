@@ -30,8 +30,8 @@ object Net {
     fun get(url: String, timeoutMs: Int = 8000, connectMs: Int = 3000, headers: Map<String, String> = emptyMap()): Res =
         call("GET", url, null, timeoutMs, connectMs, headers)
 
-    fun postJson(url: String, json: String, timeoutMs: Int = 60_000, connectMs: Int = 3000): Res =
-        call("POST", url, json, timeoutMs, connectMs, mapOf("Content-Type" to "application/json"))
+    fun postJson(url: String, json: String, timeoutMs: Int = 60_000, connectMs: Int = 3000, headers: Map<String, String> = emptyMap()): Res =
+        call("POST", url, json, timeoutMs, connectMs, mapOf("Content-Type" to "application/json") + headers)
 
     private fun call(method: String, url: String, body: String?, timeoutMs: Int, connectMs: Int, headers: Map<String, String>): Res {
         val c = URL(url).openConnection() as HttpURLConnection

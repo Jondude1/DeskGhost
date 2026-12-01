@@ -102,6 +102,15 @@ class MainActivity : Activity(), SensorEventListener {
         main.post(dayLoop)
     }
 
+    /** Copy an Anthropic API key, then long-press the eyes: it's saved once, only on this phone. */
+    private fun takeKeyFromClipboard(): Boolean {
+        val clip = getSystemService(android.content.ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+        if (clip == null || !clip.startsWith("sk-ant-") || clip == Prefs.claudeKey) return false
+        Prefs.claudeKey = clip
+        showCard("Backup brain", "Claude key saved. If Athena can't be reached, I'll talk to Claude directly.")
+        return true
+    }
+
     // ───────── UI ─────────
 
     private fun buildUi() {
@@ -111,7 +120,7 @@ class MainActivity : Activity(), SensorEventListener {
         saver.gatherSystems = { Status.gather(applicationContext, whereLabel()).also { lastSystems = it } }
         root.addView(saver, FrameLayout.LayoutParams(-1, -1))
         root.addView(face, FrameLayout.LayoutParams(-1, -1))
-        face.setOnLongClickListener { showInfo(); true }
+        face.setOnLongClickListener { if (!takeKeyFromClipboard()) showInfo(); true }
         face.setOnClickListener { lastInteraction = now(); if (endSaver()) return@setOnClickListener; if (panel.visibility == View.VISIBLE) dismissCard() else engine.perform(Trick.BOUNCE, now()) }
 
         panel = CardPanel(this)
@@ -207,7 +216,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun showInfo() {
         val mirror = listOf("top-bottom", "left-right", "both", "off")[Prefs.mirror]
-        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nHub: ${Hub.status}\nOn its own: ${planner.countToday} today, next in ~${((planner.nextAt - now()) / 60_000).coerceAtLeast(0)} min${if (now() < hushUntil) " (hushed)" else ""}\nLight: ${if (lux < 0) "no sensor" else "${lux.toInt()} lux (room ~${light.dayLevel.toInt()})"}${if (lightsOut) " — lights out" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in · ${voice?.lastEngine}" else "silent (no headphones)"}"))
+        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: ${Brain.lastRoute}${if (Prefs.claudeKey.isBlank()) " (no backup key)" else " (backup key saved)"}\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nHub: ${Hub.status}\nOn its own: ${planner.countToday} today, next in ~${((planner.nextAt - now()) / 60_000).coerceAtLeast(0)} min${if (now() < hushUntil) " (hushed)" else ""}\nLight: ${if (lux < 0) "no sensor" else "${lux.toInt()} lux (room ~${light.dayLevel.toInt()})"}${if (lightsOut) " — lights out" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in · ${voice?.lastEngine}" else "silent (no headphones)"}"))
         checkUpdate(force = true, announce = true)
     }
 
