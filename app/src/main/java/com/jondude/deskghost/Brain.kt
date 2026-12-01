@@ -99,23 +99,26 @@ object Brain {
     @Volatile private var hermesDownAt = 0L
 
     /**
-     * Hermes through Athena first. If Athena can't be reached (a power cut at home, the tailnet down) and a backup
-     * key has been saved on this device, the same question goes straight to Claude over the internet.
-     * While Hermes is known to be down it goes straight there for two minutes instead of waiting on it each time.
+     * Hermes through Athena first. If Athena can't be reached (a power cut, the tailnet down), the question goes to
+     * Claude through the hub on Obelisk (which sits on a UPS and holds the key itself), and as a last resort straight to
+     * Claude with a key saved on this phone. While Hermes is known to be down it skips it for two minutes.
      */
     private fun complete(msgs: JSONArray, timeoutMs: Int): Net.Res {
-        val key = Prefs.claudeKey
-        val skipHermes = key.isNotBlank() && System.currentTimeMillis() - hermesDownAt < 120_000
-        if (!skipHermes) {
+        var first: Net.Res? = null
+        if (System.currentTimeMillis() - hermesDownAt >= 120_000) {
             val r = Net.postJson("$HERMES/chat/completions", JSONObject().put("model", "hermes").put("messages", msgs).toString(), timeoutMs, 4000)
             if (r.code in 200..299) { lastRoute = "Hermes"; hermesDownAt = 0; return r }
-            if (key.isBlank()) return r
-            hermesDownAt = System.currentTimeMillis()
+            hermesDownAt = System.currentTimeMillis(); first = r
         }
-        val c = claude(msgs, key, timeoutMs)
-        if (c.code in 200..299) { lastRoute = "Claude (direct, Athena unreachable)"; return c }
+        val h = Net.postJson("$OBELISK_HUB/atlas/ask-claude", JSONObject().put("messages", msgs).toString(), timeoutMs, 4000)
+        if (h.code in 200..299) { lastRoute = "Claude via Obelisk (Athena unreachable)"; return h }
+        val key = Prefs.claudeKey
+        if (key.isNotBlank()) {
+            val c = claude(msgs, key, timeoutMs)
+            if (c.code in 200..299) { lastRoute = "Claude direct (Athena and Obelisk unreachable)"; return c }
+        }
         lastRoute = "no brain reachable"
-        return c
+        return first ?: h
     }
 
     /** Blocking. Anthropic's Messages API, answered in the same shape Hermes uses so the rest doesn't care. */
@@ -147,8 +150,7 @@ object Brain {
         val res = complete(msgs, 90_000)
         if (res.code !in 200..299) {
             return Reply.Card("Can't reach Hermes",
-                if (Prefs.claudeKey.isBlank()) (if (res.code < 0) "Athena didn't answer. Is Tailscale on for this phone?" else "Hermes said ${res.code}.")
-                else "Neither Athena nor Claude answered. Is there any internet?")
+                if (res.code < 0) "Athena didn't answer, and neither did Claude. Is Tailscale on, and is there any internet?" else "Hermes said ${res.code}.")
         }
         val raw = parse(res.body) ?: return Reply.Card("Hmm", "I got an answer I couldn't read.")
         val img = imageIn(res.body, raw)
