@@ -66,3 +66,48 @@ class LightSense {
 
     companion object { const val MIN_DAY = 4f; const val DARK_MS = 45_000L }
 }
+
+/**
+ * Finger snaps from the mic, in 10 ms frames. A snap is a sudden, bright (high-frequency), very short burst:
+ * far louder than the room for a frame or two, then gone within ~60 ms. Speech is slower and darker,
+ * so it doesn't count. One snap = 1, two snaps close together = 2 (reported once the pattern is clear).
+ */
+class SnapDetector {
+    private var bg = 0.0
+    private var cand = -1L          // time of a burst being checked
+    private var candE = 0.0
+    private var lastSnap = -1L
+    private var quietUntil = 0L
+    private var prevE = 0.0
+
+    /** [e] mean square of the frame, [hf] share of its energy that's high-frequency (0–1), [t] ms. Returns 0, 1 or 2. */
+    fun feed(e: Double, hf: Double, t: Long): Int {
+        val before = prevE; prevE = e
+        var out = 0
+        // A single snap is only final once the window for a second one has passed.
+        if (lastSnap >= 0 && t - lastSnap > DOUBLE_MS) { out = 1; lastSnap = -1 }
+
+        if (cand >= 0) {
+            // Is it dying away fast enough to be a snap (not a voice or a thud)?
+            if (e < candE / DECAY) {
+                cand = -1
+                if (lastSnap >= 0 && t - lastSnap >= 100) { lastSnap = -1; quietUntil = t + 600; return 2 }
+                lastSnap = t; quietUntil = t + 100
+            } else if (t - cand > 70) { cand = -1; quietUntil = t + 300 } // too long to be a snap
+            return out
+        }
+        // A snap comes out of quiet: the frame before must be far softer.
+        if (t >= quietUntil && e > MIN_E && e > bg * ATTACK && e > before * 8 && hf > MIN_HF) { cand = t; candE = e; return out }
+        // Follow the room's background, ignoring the bursts themselves.
+        bg = if (bg == 0.0) e else bg + (e - bg) * (if (e > bg * 3) 0.002 else 0.03)
+        return out
+    }
+
+    companion object {
+        const val ATTACK = 14.0       // this many times louder than the room…
+        const val MIN_E = 350.0 * 350 // …and at least this loud (16-bit RMS 350)
+        const val MIN_HF = 0.22       // bright, not boomy (the box muffles a little)
+        const val DECAY = 6.0         // and down to a sixth within 70 ms
+        const val DOUBLE_MS = 650L    // a second snap within this is a double
+    }
+}

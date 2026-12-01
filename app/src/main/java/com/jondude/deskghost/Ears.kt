@@ -17,7 +17,10 @@ import kotlin.math.sqrt
  * same 100 ms blocks give the room's loudness to [SoundSense]. Only the level is used; no audio is kept
  * or sent anywhere. On a wake it lets go of the mic so speech recognition can have it, then waits for [resume].
  */
-class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, private val onWake: () -> Unit) {
+class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, private val onWake: () -> Unit,
+           private val onDoubleSnap: () -> Unit = {}) {
+    private val snaps = SnapDetector()
+    private var clock = 0L
     @Volatile var status = "starting"; private set
     @Volatile private var running = false
     @Volatile private var paused = false
@@ -87,6 +90,24 @@ class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, priv
                     for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
                     val rms = sqrt(sum / n)
                     onLevel(rms)
+                    // Snaps: one wakes it like "Atlas", two check for an update.
+                    var f = 0
+                    while (f + 160 <= n) {
+                        var es = 0.0; var ds = 0.0
+                        for (i in f until f + 160) {
+                            val x = buf[i].toDouble(); es += x * x
+                            if (i > f) { val d = x - buf[i - 1]; ds += d * d }
+                        }
+                        val e = es / 160
+                        val hf = if (es > 0) (ds / (4 * es)).coerceIn(0.0, 1.0) else 0.0
+                        clock += 10
+                        when (snaps.feed(e, hf, clock)) {
+                            1 -> heard = true
+                            2 -> onDoubleSnap()
+                        }
+                        f += 160
+                    }
+                    if (heard) break
                     // Automatic gain: the mic sits muffled at the top of the box, so lift quiet speech toward a
                     // steady level before the spotter hears it. Gain moves slowly and never clips.
                     if (rms > 30) {

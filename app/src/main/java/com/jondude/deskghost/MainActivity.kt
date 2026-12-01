@@ -40,6 +40,7 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var root: FrameLayout
     private lateinit var panel: CardPanel
     private lateinit var status: TextView
+    private lateinit var holo: HologramView
     /** True while the card on screen is the live listening/answer card for a conversation. */
     private var talkCard = false
     /** Listening for a follow-up question after an answer, without the wake word. */
@@ -120,6 +121,8 @@ class MainActivity : Activity(), SensorEventListener {
             maxLines = 2; visibility = View.GONE
         }
         root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(24), 0, dp(24), dp(14)) })
+        holo = HologramView(this)
+        root.addView(holo, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutPanel() }
         applyMirror()
@@ -396,7 +399,8 @@ class MainActivity : Activity(), SensorEventListener {
         if (ears != null || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         ears = Ears(applicationContext,
             onLevel = { rms -> val e = sound.feed(rms); if (e != SoundEvent.NONE) main.post { onSound(e) } },
-            onWake = { main.post { onWake() } }
+            onWake = { main.post { onWake() } },
+            onDoubleSnap = { main.post { onDoubleSnap() } }
         ).also { it.start() }
     }
 
@@ -552,6 +556,52 @@ class MainActivity : Activity(), SensorEventListener {
                 Prefs.lastDream = pick.first
             }
         } else nextDream = 0L
+    }
+
+    // ───────── Status hologram ─────────
+
+    private fun runStatus() {
+        val n = now()
+        lastInteraction = n
+        engine.busy = Mood.THINKING
+        face.animate().alpha(0.12f).setDuration(400).start()
+        holo.onDone = {
+            face.animate().alpha(1f).setDuration(500).start()
+            engine.busy = null; engine.glance(0f, 0f, now(), 1200)
+            ears?.resume()
+        }
+        holo.scan()
+        val where = when (presence.state) {
+            PresenceTracker.State.HERE -> "at your desk"
+            PresenceTracker.State.AWAY -> "away"
+            PresenceTracker.State.UNKNOWN -> "no beacon"
+        }
+        work.execute {
+            val list = Status.gather(applicationContext, where)
+            main.post {
+                holo.show(list)
+                voice?.say(Status.spoken(list))
+                Hub.logAsync("Atlas", "Status: " + list.joinToString("; ") { "${it.name} ${it.detail}" })
+            }
+        }
+    }
+
+    /** Two snaps: check for an update, and install it if there is one. */
+    private fun onDoubleSnap() {
+        if (engine.busy != null || updating) return
+        val n = now()
+        lastInteraction = n
+        engine.perform(Trick.NOD, n)
+        present(Card("Updates", "Checking…"))
+        work.execute {
+            val r = Updater.check()
+            main.post {
+                pendingUpdate = r
+                val c = if (r == null) Card("Up to date", "DeskGhost ${BuildConfig.VERSION_NAME} is the latest.") else Card("Updating", "Getting ${r.tag}…")
+                if (panel.visibility == View.VISIBLE) { panel.update(c); main.removeCallbacks(dismissRunnable); main.postDelayed(dismissRunnable, 5000) } else present(c)
+                if (r != null) startUpdate()
+            }
+        }
     }
 
     /** At wind-down: the day's diary on a card (and in his ears), and a note for the rest of Atlas. */
@@ -877,6 +927,7 @@ class MainActivity : Activity(), SensorEventListener {
                 if (talkCard) panel.update(Card(if (k == MomentKind.DRAWING) "Drawing…" else "Hmm…", "Let me think of something."))
                 runMoment(k, asked = true)
             }
+            Reply.Status -> { closeTalk(); runStatus() }
             Reply.Hush -> { hushUntil = n + 2 * 60 * 60_000; done("", "Okay. I'll keep to myself for a couple of hours.", 4) }
             Reply.Unhush -> { hushUntil = 0; engine.cheer(n); done("", "Yay. I've got things to tell you.", 4) }
             Reply.ListReminders -> {

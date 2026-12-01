@@ -290,3 +290,44 @@ class LifeTest {
         assertTrue(Doodles.BUILT_IN.size >= 3)
     }
 }
+
+class StarkTest {
+    private fun frames(d: SnapDetector, list: List<Pair<Double, Double>>, t0: Long): Pair<List<Int>, Long> {
+        var t = t0; val out = mutableListOf<Int>()
+        for ((e, hf) in list) { t += 10; d.feed(e, hf, t).let { if (it != 0) out += it } }
+        return out to t
+    }
+    private val room = List(100) { 200.0 * 200 to 0.1 }
+    private val snap = listOf(3000.0 * 3000 to 0.45, 600.0 * 600 to 0.3, 250.0 * 250 to 0.1)
+    private val quiet = List(80) { 200.0 * 200 to 0.1 }
+
+    @Test fun oneSnapWakesTwoSnapsUpdate() {
+        val d = SnapDetector()
+        var (o, t) = frames(d, room, 0)
+        assertTrue(o.isEmpty())
+        val one = frames(d, snap + quiet, t); assertEquals(listOf(1), one.first); t = one.second
+        val two = frames(d, snap + List(25) { 200.0 * 200 to 0.1 } + snap + quiet, t)
+        assertEquals(listOf(2), two.first)
+    }
+
+    @Test fun talkingIsNotASnap() {
+        val d = SnapDetector()
+        val (_, t) = frames(d, room, 0)
+        // Loud but dark and drawn out, like a voice.
+        val voice = List(40) { 3000.0 * 3000 to 0.08 }
+        assertTrue(frames(d, voice + quiet, t).first.isEmpty())
+        // Loud and bright but long, like a crash that keeps ringing: no.
+        val ring = List(15) { 3000.0 * 3000 to 0.5 }
+        assertTrue(frames(d, ring + quiet, t + 2000).first.isEmpty())
+    }
+
+    @Test fun statusHeadlineAndCommand() {
+        val ok = listOf(Sys("Hermes", "online", Sys.State.OK), Sys("Home", "up", Sys.State.OK))
+        assertEquals("ALL SYSTEMS NOMINAL", Status.headline(ok))
+        assertEquals("1 NEEDS ATTENTION", Status.headline(ok + Sys("Athena", "1 down", Sys.State.WARN)))
+        assertTrue(Brain.local("status report") is Reply.Status)
+        assertTrue(Brain.local("run diagnostics") is Reply.Status)
+        val a = Status.athenaSys(Net.Res(200, """{"containers":[{"name":"hermes","status":"Up 3 days"},{"name":"piped-nginx","status":"Exited (1)"}],"updated":5}"""), true)
+        assertEquals(Sys.State.WARN, a.state); assertTrue(a.detail.contains("1 down"))
+    }
+}

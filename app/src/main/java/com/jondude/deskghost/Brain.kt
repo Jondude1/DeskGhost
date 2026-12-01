@@ -21,6 +21,7 @@ sealed class Reply {
     object ListReminders : Reply()
     data class DoMoment(val kind: MomentKind?) : Reply()
     object Hush : Reply()
+    object Status : Reply()
     object Unhush : Reply()
 }
 
@@ -47,6 +48,8 @@ object Brain {
             t in setOf("done", "got it", "i did it", "did it", "i'm done", "finished", "it's done", "all done", "i did") -> Reply.Done
             t in setOf("snooze", "later", "remind me later", "not now", "in a bit", "snooze it") -> Reply.Snooze
             has("my reminders", "any reminders", "what reminders") -> Reply.ListReminders
+            t in setOf("status", "status report", "system status", "systems status", "systems check", "system check", "run diagnostics", "diagnostics")
+                || has("how are my systems", "systems report", "status report") -> Reply.Status
             has("surprise me", "say something", "entertain me", "talk to me", "i'm bored", "im bored") -> Reply.DoMoment(null)
             has("draw me", "draw something", "make me a drawing", "doodle") -> Reply.DoMoment(MomentKind.DRAWING)
             has("tell me a joke", "another joke", "know any jokes", "make me laugh") -> Reply.DoMoment(MomentKind.JOKE)
