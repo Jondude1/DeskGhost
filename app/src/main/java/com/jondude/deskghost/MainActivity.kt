@@ -19,9 +19,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.TextView
 import com.jondude.deskghost.update.Updater
 import java.time.DayOfWeek
@@ -35,11 +33,11 @@ class MainActivity : Activity() {
     private val engine = FaceEngine()
     private val sound = SoundSense()
     private lateinit var face: FaceView
-    private lateinit var card: LinearLayout
-    private lateinit var cardTitle: TextView
-    private lateinit var cardBody: TextView
-    private lateinit var banner: LinearLayout
-    private lateinit var bannerText: TextView
+    private lateinit var root: FrameLayout
+    private lateinit var panel: CardPanel
+    private lateinit var status: TextView
+    /** Cards waiting their turn, so nothing gets cut off mid-read. */
+    private val queue = ArrayDeque<Card>()
     private var ears: Ears? = null
     private var recognizer: SpeechRecognizer? = null
 
@@ -50,6 +48,7 @@ class MainActivity : Activity() {
     private var awakeUntil = 0L
     private var nextYawn = 0L
     private var pendingUpdate: Updater.Release? = null
+    private var announcedTag = ""
     private var updating = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,57 +66,96 @@ class MainActivity : Activity() {
     // ───────── UI ─────────
 
     private fun buildUi() {
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         face = FaceView(this, engine)
         root.addView(face, FrameLayout.LayoutParams(-1, -1))
         face.setOnLongClickListener { showInfo(); true }
-        face.setOnClickListener { if (card.visibility == View.VISIBLE) hideCard() else engine.perform(Trick.BOUNCE, now()) }
+        face.setOnClickListener { if (panel.visibility == View.VISIBLE) dismissCard() else engine.perform(Trick.BOUNCE, now()) }
 
-        card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(14))
-            background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(Color.argb(225, 16, 24, 30)); setStroke(dp(1), Color.argb(90, 120, 230, 255)) }
-            visibility = View.GONE
-        }
-        cardTitle = TextView(this).apply { setTextColor(Color.rgb(120, 230, 255)); textSize = 15f; typeface = Typeface.DEFAULT_BOLD }
-        cardBody = TextView(this).apply { setTextColor(Color.rgb(225, 235, 240)); textSize = 17f; setLineSpacing(0f, 1.15f) }
-        card.addView(cardTitle); card.addView(cardBody)
-        root.addView(card, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(16), 0, dp(16), dp(18)) })
+        panel = CardPanel(this)
+        panel.setOnClickListener { dismissCard() }
+        root.addView(panel, FrameLayout.LayoutParams(0, -1))
 
-        banner = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(6), dp(8), dp(6))
-            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(Color.argb(235, 20, 40, 50)) }
-            visibility = View.GONE
+        // A small, quiet line for live status ("listening…", what it heard). Big cards are for answers.
+        status = TextView(this).apply {
+            setTextColor(Color.argb(200, 170, 210, 225)); textSize = 22f; gravity = Gravity.CENTER
+            maxLines = 2; visibility = View.GONE
         }
-        bannerText = TextView(this).apply { setTextColor(Color.WHITE); textSize = 14f }
-        banner.addView(bannerText, LinearLayout.LayoutParams(0, -2, 1f))
-        banner.addView(Button(this).apply { text = "Update"; setOnClickListener { startUpdate() } })
-        banner.addView(Button(this).apply { text = "Later"; setOnClickListener { banner.visibility = View.GONE } })
-        root.addView(banner, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply { setMargins(dp(12), dp(10), dp(12), 0) })
+        root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(24), 0, dp(24), dp(14)) })
         setContentView(root)
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutPanel() }
+        applyMirror()
     }
 
-    private val hideCardRunnable = Runnable { hideCard() }
-
-    private fun showCard(title: String, body: String, seconds: Long = 20) {
-        cardTitle.text = title
-        cardTitle.visibility = if (title.isBlank()) View.GONE else View.VISIBLE
-        cardBody.text = body
-        if (card.visibility != View.VISIBLE) { card.alpha = 0f; card.visibility = View.VISIBLE; card.animate().alpha(1f).setDuration(250).start() }
-        main.removeCallbacks(hideCardRunnable)
-        if (seconds > 0) main.postDelayed(hideCardRunnable, seconds * 1000)
+    /** The card takes nearly the whole screen; the eyes keep a small strip on the viewer's left. */
+    private fun layoutPanel() {
+        val w = root.width; if (w == 0) return
+        val lp = panel.layoutParams as FrameLayout.LayoutParams
+        val want = (w * 0.79f).toInt()
+        val g = if (mirroredX()) Gravity.START else Gravity.END
+        if (lp.width != want || lp.gravity != g) {
+            lp.width = want; lp.gravity = g
+            lp.setMargins(dp(10), dp(10), dp(10), dp(10))
+            panel.layoutParams = lp
+        }
     }
 
-    private fun hideCard() {
-        main.removeCallbacks(hideCardRunnable)
-        card.animate().alpha(0f).setDuration(300).withEndAction { card.visibility = View.GONE }.start()
+    private fun mirroredX() = Prefs.mirror == 1 || Prefs.mirror == 2
+
+    /** The phone lies at the top of a Pepper's ghost box, so the whole picture is drawn mirrored. */
+    private fun applyMirror() {
+        val m = Prefs.mirror
+        root.scaleY = if (m == 0 || m == 2) -1f else 1f
+        root.scaleX = if (m == 1 || m == 2) -1f else 1f
+        face.mirroredX = mirroredX(); panel.mirroredX = mirroredX()
+        layoutPanel()
+    }
+
+    // ───────── Cards ─────────
+
+    private val dismissRunnable = Runnable { dismissCard() }
+
+    /** Present a card: the eyes glance over, shrink and step aside, then the card slides in from the right. */
+    private fun present(c: Card) {
+        if (panel.visibility == View.VISIBLE) { queue.addLast(c); return }
+        hideStatus()
+        val n = now()
+        engine.glance(if (mirroredX()) -0.9f else 0.9f, 0f, n, 900)
+        face.presenting = true
+        main.postDelayed({
+            panel.show(c)
+            main.removeCallbacks(dismissRunnable)
+            main.postDelayed(dismissRunnable, CardPanel.secondsFor(c) * 1000)
+        }, 260)
+    }
+
+    /** Slide it out, then the eyes grow back, unless another card is waiting. */
+    private fun dismissCard() {
+        main.removeCallbacks(dismissRunnable)
+        panel.hide {
+            val next = queue.removeFirstOrNull()
+            if (next != null) main.postDelayed({ panel.show(next); main.postDelayed(dismissRunnable, CardPanel.secondsFor(next) * 1000) }, 200)
+            else { face.presenting = false; engine.glance(0f, 0f, now(), 1500) }
+        }
+    }
+
+    private fun showCard(title: String, body: String, @Suppress("UNUSED_PARAMETER") seconds: Long = 0, asked: String = "") =
+        present(Card(title, body, null, asked))
+
+    private fun showStatus(text: String) {
+        status.text = text
+        if (status.visibility != View.VISIBLE) { status.alpha = 0f; status.visibility = View.VISIBLE; status.animate().alpha(1f).setDuration(200).start() }
+    }
+
+    private fun hideStatus() {
+        if (status.visibility == View.VISIBLE) status.animate().alpha(0f).setDuration(250).withEndAction { status.visibility = View.GONE }.start()
     }
 
     private fun showInfo() {
         val node = Prefs.officeNode.ifBlank { "not found yet" }
-        showCard("DeskGhost ${BuildConfig.VERSION_NAME}", "Office node: $node\nEars: ${ears?.status ?: "off"}\nTap here to check for updates.", 15)
-        card.setOnClickListener { card.setOnClickListener(null); checkUpdate(force = true, announce = true) }
+        val mirror = listOf("top-bottom", "left-right", "both", "off")[Prefs.mirror]
+        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Office node: $node\nEars: ${ears?.status ?: "off"}\nMirror: $mirror"))
+        checkUpdate(force = true, announce = true)
     }
 
     private fun immersive() {
@@ -152,7 +190,7 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startEars()
-        else showCard("I can't hear", "Allow the microphone so I can hear \"Atlas\" and the room.", 0)
+        else showCard("I can't hear", "Allow the microphone so I can hear “Atlas” and the room.")
     }
 
     private fun startEars() {
@@ -258,7 +296,7 @@ class MainActivity : Activity() {
         val n = now()
         engine.notice(n)
         engine.busy = Mood.LISTENING
-        showCard("", "Listening…", 0)
+        showStatus("Listening…")
         main.postDelayed({ listen() }, 400)
     }
 
@@ -269,7 +307,7 @@ class MainActivity : Activity() {
         recognizer = r
         r.setRecognitionListener(object : RecognitionListener {
             override fun onPartialResults(b: Bundle?) {
-                b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { showCard("", "“$it”", 0) }
+                b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { showStatus("“$it”") }
             }
             override fun onResults(b: Bundle?) {
                 val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
@@ -293,30 +331,38 @@ class MainActivity : Activity() {
 
     private fun handle(text: String) {
         engine.busy = Mood.THINKING
-        showCard("", "“$text”", 0)
+        showStatus("“$text”")
+        lastAsked = text
         work.execute {
             val reply = Brain.local(text) ?: Brain.ask(text)
-            main.post { apply(reply) }
+            // Fetch any picture before presenting, so the card arrives whole.
+            val img = (reply as? Reply.Card)?.imageUrl?.let { Net.bitmap(it) }
+            main.post { apply(reply, img) }
         }
     }
 
-    private fun apply(reply: Reply) {
+    private var lastAsked = ""
+
+    private fun apply(reply: Reply, img: android.graphics.Bitmap? = null) {
         val n = now()
         when (reply) {
-            is Reply.Card -> done(reply.title, reply.body, 30)
-            is Reply.DoTrick -> { doneTalking(); hideCard(); engine.perform(reply.trick, n) }
-            Reply.Cheer -> { doneTalking(); hideCard(); engine.cheer(n) }
+            is Reply.Card -> { doneTalking(); present(Card(reply.title, reply.body, img, lastAsked)) }
+            is Reply.DoTrick -> { doneTalking(); hideStatus(); engine.perform(reply.trick, n) }
+            Reply.Cheer -> { doneTalking(); hideStatus(); engine.cheer(n) }
+            Reply.Flip -> { doneTalking(); hideStatus(); Prefs.mirror = (Prefs.mirror + 1) % 4; applyMirror()
+                present(Card("Mirror", listOf("Flipped top to bottom", "Flipped left to right", "Flipped both ways", "Not flipped")[Prefs.mirror] + ". Say “flip the screen” again to try the next way.")) }
             Reply.Nap -> { doneTalking(); napUntil = n + 30 * 60_000; awakeUntil = 0; done("", "Napping for half an hour. Say “Atlas” if you need me.", 6) }
-            Reply.WakeUp -> { doneTalking(); napUntil = 0; awakeUntil = n + 30 * 60_000; engine.perform(Trick.STRETCH, n); hideCard() }
+            Reply.WakeUp -> { doneTalking(); hideStatus(); napUntil = 0; awakeUntil = n + 30 * 60_000; engine.perform(Trick.STRETCH, n) }
             Reply.Update -> { doneTalking(); if (pendingUpdate != null) startUpdate() else checkUpdate(force = true, announce = true) }
         }
     }
 
     private fun doneTalking() { engine.busy = null; ears?.resume() }
 
-    private fun done(title: String, body: String, seconds: Long) {
+    private fun done(title: String, body: String, @Suppress("UNUSED_PARAMETER") seconds: Long) {
         doneTalking()
-        showCard(title, body, seconds)
+        if (title.isBlank() && body.length < 40) { showStatus(body); main.postDelayed({ hideStatus() }, 3000) }
+        else showCard(title, body)
     }
 
     // ───────── Updates ─────────
@@ -330,9 +376,7 @@ class MainActivity : Activity() {
             main.post {
                 pendingUpdate = r
                 if (r != null) {
-                    bannerText.text = "Update available — ${r.tag}"
-                    banner.visibility = View.VISIBLE
-                    if (announce) showCard("Update available", "${r.tag} is ready. Say “Atlas, update” or tap Update.", 20)
+                    if (announce || r.tag != announcedTag) { announcedTag = r.tag; showCard("Update ready", "${r.tag} is here. Say “Atlas, update”.") }
                 } else if (announce) showCard("Up to date", "DeskGhost ${BuildConfig.VERSION_NAME} is the latest.", 8)
             }
         }
@@ -341,16 +385,15 @@ class MainActivity : Activity() {
     private fun startUpdate() {
         val r = pendingUpdate ?: return
         if (updating) return
-        if (!Updater.canInstall(this)) { showCard("One-time step", "Allow DeskGhost to install updates, then say “Atlas, update” again.", 30); return }
+        if (!Updater.canInstall(this)) { showCard("One-time step", "Allow DeskGhost to install updates, then say “Atlas, update” again."); return }
         updating = true
-        banner.visibility = View.GONE
-        showCard("Updating", "Downloading ${r.tag}…", 0)
+        showStatus("Downloading ${r.tag}…")
         work.execute {
-            val f = Updater.download(this, r) { pct -> main.post { cardBody.text = "Downloading ${r.tag}… $pct%" } }
+            val f = Updater.download(this, r) { pct -> main.post { status.text = "Downloading ${r.tag}… $pct%" } }
             main.post {
                 updating = false
                 if (f == null) showCard("Update", "The download didn't finish. I'll try again later.", 10)
-                else { hideCard(); Updater.install(this, f) }
+                else { hideStatus(); Updater.install(this, f) }
             }
         }
     }

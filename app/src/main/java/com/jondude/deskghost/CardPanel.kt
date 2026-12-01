@@ -1,0 +1,102 @@
+package com.jondude.deskghost
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.AccelerateInterpolator
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+
+/** One thing to present: a short heading, the main text, optionally a picture, and what Jon asked. */
+data class Card(val title: String, val body: String, val image: Bitmap? = null, val asked: String = "")
+
+/**
+ * The card that slides in from the viewer's right while the eyes step aside. Big, high-contrast text
+ * sized to fill the space, so it reads through the mirror box. A picture, when there is one, sits above the text.
+ */
+class CardPanel(ctx: Context) : FrameLayout(ctx) {
+    private val box = LinearLayout(ctx)
+    private val asked = TextView(ctx)
+    private val title = TextView(ctx)
+    private val image = ImageView(ctx)
+    private val body = TextView(ctx)
+    /** Set when the whole screen is mirrored left-right, so "from the right" still means the viewer's right. */
+    var mirroredX = false
+    val showing get() = visibility == View.VISIBLE && translationX == 0f
+
+    init {
+        visibility = View.GONE
+        box.orientation = LinearLayout.VERTICAL
+        box.gravity = Gravity.CENTER_VERTICAL
+        box.background = GradientDrawable().apply {
+            cornerRadius = dp(26f); setColor(Color.rgb(10, 18, 24)); setStroke(dp(2f).toInt(), Color.argb(150, 120, 230, 255))
+        }
+        val pad = dp(22f).toInt()
+        box.setPadding(pad, pad, pad, pad)
+
+        asked.setTextColor(Color.argb(170, 170, 200, 215)); asked.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        asked.maxLines = 1; asked.ellipsize = android.text.TextUtils.TruncateAt.END
+        title.setTextColor(Color.rgb(120, 230, 255)); title.typeface = Typeface.DEFAULT_BOLD
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f); title.maxLines = 2
+        image.scaleType = ImageView.ScaleType.FIT_CENTER; image.adjustViewBounds = true
+        body.setTextColor(Color.WHITE); body.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        body.gravity = Gravity.CENTER_VERTICAL
+        body.setAutoSizeTextTypeUniformWithConfiguration(22, 80, 2, TypedValue.COMPLEX_UNIT_SP)
+        body.setLineSpacing(0f, 1.08f)
+
+        box.addView(asked, LinearLayout.LayoutParams(-1, -2))
+        box.addView(title, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4f).toInt() })
+        box.addView(image, LinearLayout.LayoutParams(-1, 0, 1.2f).apply { topMargin = dp(10f).toInt() })
+        box.addView(body, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8f).toInt() })
+        addView(box, LayoutParams(-1, -1))
+    }
+
+    fun show(c: Card) {
+        asked.text = if (c.asked.isBlank()) "" else "“${c.asked}”"
+        asked.visibility = if (c.asked.isBlank()) View.GONE else View.VISIBLE
+        title.text = c.title
+        title.visibility = if (c.title.isBlank()) View.GONE else View.VISIBLE
+        image.setImageBitmap(c.image)
+        image.visibility = if (c.image == null) View.GONE else View.VISIBLE
+        body.text = c.body
+        body.visibility = if (c.body.isBlank()) View.GONE else View.VISIBLE
+        // With a picture, the text gets less room; without, it fills the card.
+        (body.layoutParams as LinearLayout.LayoutParams).weight = if (c.image == null) 1f else 0.5f
+
+        val off = offscreen()
+        if (visibility != View.VISIBLE) { translationX = off; alpha = 1f; visibility = View.VISIBLE }
+        animate().cancel()
+        animate().translationX(0f).setDuration(480).setInterpolator(DecelerateInterpolator(2f)).start()
+    }
+
+    fun hide(after: (() -> Unit)? = null) {
+        if (visibility != View.VISIBLE) { after?.invoke(); return }
+        animate().cancel()
+        animate().translationX(offscreen()).setDuration(380).setInterpolator(AccelerateInterpolator(1.6f))
+            .withEndAction { visibility = View.GONE; image.setImageBitmap(null); after?.invoke() }.start()
+    }
+
+    /** Just past the viewer's right edge. */
+    private fun offscreen(): Float {
+        val w = (width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels).toFloat()
+        return (w + dp(60f)) * (if (mirroredX) -1 else 1)
+    }
+
+    private fun dp(v: Float) = v * resources.displayMetrics.density
+
+    companion object {
+        /** On screen 5–10 s: longer for more words or a picture. */
+        fun secondsFor(c: Card): Long {
+            val words = (c.title + " " + c.body).split(Regex("\\s+")).count { it.isNotBlank() }
+            return (5 + words / 6 + (if (c.image != null) 2 else 0)).toLong().coerceIn(5, 10)
+        }
+    }
+}

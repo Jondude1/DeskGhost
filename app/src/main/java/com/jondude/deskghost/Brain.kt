@@ -10,12 +10,13 @@ import java.util.concurrent.TimeUnit
 
 /** What DeskGhost does with something Jon said. */
 sealed class Reply {
-    data class Card(val title: String, val body: String) : Reply()
+    data class Card(val title: String, val body: String, val imageUrl: String? = null) : Reply()
     data class DoTrick(val trick: Trick, val card: String? = null) : Reply()
     object Cheer : Reply()
     object Nap : Reply()
     object WakeUp : Reply()
     object Update : Reply()
+    object Flip : Reply()
 }
 
 /**
@@ -25,7 +26,9 @@ sealed class Reply {
  */
 object Brain {
     private const val SYSTEM = "You are Atlas, speaking through DeskGhost, a pair of animated eyes on Jon's office desk. " +
-        "Your reply is shown as a small card under the eyes, never spoken. Answer in one to three short sentences, plain text, no markdown."
+        "Your reply is shown on a card for about ten seconds in big type, never spoken. Answer in at most two short sentences " +
+        "(under 30 words), plain text, no markdown. If a picture would genuinely help (a place, a thing, a diagram), put one direct " +
+        "image URL (ending .jpg, .png or .webp) alone on the last line."
 
     /** Recent turns, so follow-ups make sense. */
     private val history = ArrayDeque<Pair<String, String>>()
@@ -51,6 +54,7 @@ object Brain {
             has("thanks", "thank you", "good job", "good ghost", "nice work", "love you", "you're the best") -> Reply.Cheer
             has("go to sleep", "goodnight", "good night", "take a nap", "nap") -> Reply.Nap
             has("wake up") -> Reply.WakeUp
+            has("flip the screen", "flip screen", "flip it", "flip the display", "mirror the screen") -> Reply.Flip
             has("update yourself", "install the update", "update") && t.split(" ").size <= 4 -> Reply.Update
             has("what time", "the time") && t.split(" ").size <= 6 ->
                 Reply.Card(now.format(DateTimeFormatter.ofPattern("h:mm a")), now.format(DateTimeFormatter.ofPattern("EEEE, MMMM d")))
@@ -87,11 +91,36 @@ object Brain {
             if (res.code < 0) OfficeNode.forget()
             return Reply.Card("Hmm", if (res.code < 0) "Athena didn't answer." else "The office node said ${res.code}.")
         }
-        val answer = parse(res.body) ?: return Reply.Card("Hmm", "I got an answer I couldn't read.")
+        val raw = parse(res.body) ?: return Reply.Card("Hmm", "I got an answer I couldn't read.")
+        val img = imageIn(res.body, raw)
+        val answer = tidy(raw)
         history.addLast(text to answer)
         while (history.size > 4) history.removeFirst()
-        return Reply.Card(if (hermes) "Hermes" else "Atlas", answer)
+        return Reply.Card(if (hermes) "Hermes" else "", answer, img)
     }
+
+    private val IMG = Regex("""https?://\S+?\.(?:png|jpe?g|webp|gif)(?:\?\S*)?""", RegexOption.IGNORE_CASE)
+
+    /** A picture to show: an "image" field in the JSON, a markdown image, or an image URL in the text. */
+    fun imageIn(body: String, text: String): String? {
+        try {
+            val o = JSONObject(body)
+            listOf("image", "image_url").forEach { k -> o.optString(k).takeIf { it.startsWith("http") }?.let { return it } }
+            o.optJSONArray("images")?.optString(0)?.takeIf { it.startsWith("http") }?.let { return it }
+        } catch (_: Exception) {}
+        Regex("""!\[[^\]]*]\((https?://[^)\s]+)\)""").find(text)?.let { return it.groupValues[1] }
+        return IMG.find(text)?.value
+    }
+
+    /** Card-ready text: no markdown, no URLs, no stray whitespace. */
+    fun tidy(text: String): String = text
+        .replace(Regex("""!\[[^\]]*]\([^)]*\)"""), "")
+        .replace(Regex("""\[([^\]]+)]\([^)]*\)"""), "$1")
+        .replace(Regex("""https?://\S+"""), "")
+        .replace(Regex("""[*_`#>]+"""), "")
+        .replace(Regex("""[ \t]+"""), " ")
+        .replace(Regex("""\n{3,}"""), "\n\n")
+        .trim()
 
     /** OpenAI-shaped (choices[0].message.content), or a plain {"reply"/"text"/"content"} body. */
     fun parse(body: String): String? = try {

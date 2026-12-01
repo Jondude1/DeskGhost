@@ -18,6 +18,11 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
     var eyeColor = Color.rgb(120, 230, 255)
     /** Small corner status: weather glyph + temperature, e.g. "☀ 41°". */
     var corner: String = ""
+    /** True while a card is up: the eyes shrink and step to the viewer's left to make room. */
+    var presenting = false
+    /** Set when the whole screen is mirrored left-right, so "left" still means the viewer's left. */
+    var mirroredX = false
+    private var present = 0f
 
     private val eye = Paint(Paint.ANTI_ALIAS_FLAG)
     private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -37,16 +42,21 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
     override fun onDraw(c: Canvas) {
         val f = engine.tick(System.currentTimeMillis())
         val W = width.toFloat(); val H = height.toFloat()
-        val unit = min(W, H * 1.6f)       // eye sizes scale with the short side, wide screens get room
-        val cx = W / 2 + f.lookX * W * 0.16f
-        val cy = H * 0.46f + f.lookY * H * 0.14f + f.bob * H * 0.02f
+        // Ease toward presenting / not presenting (~0.5 s), smoothstep so it starts and lands softly.
+        present = (present + (if (presenting) 0.035f else -0.035f)).coerceIn(0f, 1f)
+        val p = present * present * (3 - 2 * present)
+        val scale = 1f - 0.72f * p
+        val unit = min(W, H * 1.6f) * scale  // big eyes most of the time; small beside a card
+        val homeX = W / 2 + (if (mirroredX) 1 else -1) * (W / 2 - W * 0.105f) * p
+        val cx = homeX + f.lookX * W * 0.16f * scale
+        val cy = H * 0.46f + (H * 0.04f * p) + f.lookY * H * 0.14f * scale + f.bob * H * 0.02f * scale
 
         val a = (255 * f.glow).toInt().coerceIn(0, 255)
         eye.color = Color.argb(a, Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor))
         glow.color = Color.argb((a * 0.18f).toInt(), Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor))
 
         c.save()
-        c.rotate(f.tilt, W / 2, H / 2)
+        c.rotate(f.tilt, homeX, H / 2)
         if (f.spiral != 0f) {
             drawSpiral(c, cx - unit * 0.19f, cy, unit * 0.13f, f.spiral)
             drawSpiral(c, cx + unit * 0.19f, cy, unit * 0.13f, -f.spiral)
@@ -66,9 +76,10 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
             text.textSize = unit * (0.05f + 0.03f * t)
             c.drawText("z", cx + unit * (0.34f + 0.06f * t), cy - unit * (0.12f + 0.14f * t), text)
         }
-        if (corner.isNotBlank()) {
-            small.textSize = H * 0.045f
-            c.drawText(corner, W - H * 0.04f, H * 0.075f, small)
+        if (corner.isNotBlank() && p < 0.5f) {
+            small.textSize = H * 0.06f
+            small.textAlign = if (mirroredX) Paint.Align.LEFT else Paint.Align.RIGHT
+            c.drawText(corner, if (mirroredX) H * 0.05f else W - H * 0.05f, H * 0.1f, small)
         }
     }
 

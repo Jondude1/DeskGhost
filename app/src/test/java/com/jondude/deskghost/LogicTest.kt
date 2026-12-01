@@ -107,4 +107,19 @@ class LogicTest {
         e.busy = Mood.LISTENING
         assertTrue(e.tick(t + 32).left.open > 0.5f) // it answers even when asleep
     }
+
+    @Test fun cardsGetPicturesAndCleanText() {
+        val raw = "The **Eiffel Tower** is 330 m tall.\nhttps://upload.example.org/eiffel.jpg"
+        assertEquals("https://upload.example.org/eiffel.jpg", Brain.imageIn("{}", raw))
+        assertEquals("The Eiffel Tower is 330 m tall.", Brain.tidy(raw))
+        assertEquals("https://x.org/a.png", Brain.imageIn("{\"image\":\"https://x.org/a.png\"}", "hi"))
+        assertNull(Brain.imageIn("{}", "no pictures here"))
+        assertEquals(Reply.Flip, Brain.local("flip the screen"))
+        assertNull(Brain.local("flip a coin for me please"))
+    }
+
+    @Test fun cardsStayFiveToTenSeconds() {
+        assertEquals(5L, CardPanel.secondsFor(Card("", "Yes.")))
+        assertEquals(10L, CardPanel.secondsFor(Card("t", (1..80).joinToString(" ") { "word" })))
+    }
 }

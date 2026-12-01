@@ -30,6 +30,11 @@ object Prefs {
         get() = sp.getLong("last_update_check", 0L)
         set(v) { sp.edit().putLong("last_update_check", v).apply() }
 
+    /** How the screen is mirrored for the Pepper's ghost box: 0 top-bottom (default), 1 left-right, 2 both, 3 none. */
+    var mirror: Int
+        get() = sp.getInt("mirror", 0)
+        set(v) { sp.edit().putInt("mirror", v).apply() }
+
     var lastMorningCard: String
         get() = sp.getString("last_morning", "") ?: ""
         set(v) { sp.edit().putString("last_morning", v).apply() }
