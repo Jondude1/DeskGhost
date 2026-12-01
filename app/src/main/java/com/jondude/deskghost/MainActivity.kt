@@ -593,10 +593,30 @@ class MainActivity : Activity(), SensorEventListener {
     /** Full brightness until then (one snap). */
     private var brightUntil = 0L
 
-    /** One snap: wide awake, screen at full brightness, for the next half hour. */
+    /**
+     * One snap does the obvious thing for the moment: closes the hologram, marks a nagging reminder done,
+     * brushes away a card (and hushes it if it's talking). With nothing going on, it wakes it up.
+     */
     private fun onSnapWake() {
         val n = now()
         lastInteraction = n
+        when {
+            holo.visibility == View.VISIBLE -> { voice?.stop(); holo.close(); return }
+            reminders.any { it.fired } -> {
+                reminders.removeAll { it.fired }; saveReminders()
+                voice?.stop(); if (panel.visibility == View.VISIBLE) dismissCard()
+                main.postDelayed({ engine.cheer(now()) }, 400)
+                Hub.logAsync("Jon", "(snapped) done with the reminder")
+                return
+            }
+            panel.visibility == View.VISIBLE && engine.busy == null -> {
+                voice?.stop(); queue.clear(); dismissCard()
+                engine.perform(Trick.NOD, n)
+                return
+            }
+            voice?.speaking == true -> { voice?.stop(); return }
+        }
+        // Nothing to answer: wide awake, screen at full brightness, for the next half hour.
         val wasAsleep = sleepingNow()
         napUntil = 0; awakeUntil = n + 30 * 60_000; brightUntil = n + 30 * 60_000
         tickDay()
