@@ -107,9 +107,12 @@ class MainActivity : Activity(), SensorEventListener {
     private fun buildUi() {
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         face = FaceView(this, engine)
+        saver = ScreensaverView(this, engine, face)
+        saver.gatherSystems = { Status.gather(applicationContext, whereLabel()).also { lastSystems = it } }
+        root.addView(saver, FrameLayout.LayoutParams(-1, -1))
         root.addView(face, FrameLayout.LayoutParams(-1, -1))
         face.setOnLongClickListener { showInfo(); true }
-        face.setOnClickListener { if (panel.visibility == View.VISIBLE) dismissCard() else engine.perform(Trick.BOUNCE, now()) }
+        face.setOnClickListener { lastInteraction = now(); if (endSaver()) return@setOnClickListener; if (panel.visibility == View.VISIBLE) dismissCard() else engine.perform(Trick.BOUNCE, now()) }
 
         panel = CardPanel(this)
         panel.setOnClickListener { dismissCard() }
@@ -158,6 +161,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     /** Present a card: the eyes glance over, shrink and step aside, then the card slides in from the right. */
     private fun present(c: Card) {
+        endSaver()
         if (talkCard && panel.visibility == View.VISIBLE) {
             talkCard = false
             panel.update(c)
@@ -258,6 +262,7 @@ class MainActivity : Activity(), SensorEventListener {
         if (engine.busy != null) return
         val n = now()
         lastInteraction = n
+        if (endSaver()) return
         if (sleepingNow()) {
             napUntil = 0; awakeUntil = n + 10 * 60_000
             tickDay()
@@ -398,7 +403,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun startEars() {
         if (ears != null || checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         ears = Ears(applicationContext,
-            onLevel = { rms -> val e = sound.feed(rms); if (e != SoundEvent.NONE) main.post { onSound(e) } },
+            onLevel = { rms -> roomLevel(rms); val e = sound.feed(rms); if (e != SoundEvent.NONE) main.post { onSound(e) } },
             onWake = { main.post { onWake() } },
             onSnaps = { k -> main.post { if (k == 1) onSnapWake() else onTripleSnap() } }
         ).also { it.start() }
@@ -459,7 +464,8 @@ class MainActivity : Activity(), SensorEventListener {
             PresenceTracker.State.AWAY -> presence.awayFor(n) > 10 * 60_000 || sound.roomEmpty
             PresenceTracker.State.UNKNOWN -> sound.roomEmpty
         }
-        val dozing = (p == DayPhase.AWAKE) && drowsy && n >= awakeUntil
+        tickSaver(n, t, p, drowsy)
+        val dozing = (p == DayPhase.AWAKE) && drowsy && n >= awakeUntil && !saver.active
         if (wasDozing && !dozing && p == DayPhase.AWAKE) engine.perform(Trick.BOUNCE, n)
         wasDozing = dozing
         engine.dozing = dozing
@@ -534,7 +540,7 @@ class MainActivity : Activity(), SensorEventListener {
 
         // Bored: Jon's here but hasn't paid it any attention for over an hour. It fidgets.
         val boredFor = n - lastInteraction
-        if (presence.state == PresenceTracker.State.HERE && boredFor > 75 * 60_000 && canPipeUp(n) && n >= nextFidget) {
+        if (presence.state == PresenceTracker.State.HERE && boredFor > 75 * 60_000 && canPipeUp(n) && n >= nextFidget && !saver.active) {
             nextFidget = n + (12 + (Math.random() * 14).toInt()) * 60_000L
             when ((0..4).random()) {
                 0 -> { face.balanceUntil = n + 7000; engine.glance(0f, -0.6f, n, 7000) }      // balancing the weather on its head
@@ -562,11 +568,73 @@ class MainActivity : Activity(), SensorEventListener {
         } else nextDream = 0L
     }
 
+    // ───────── Screensavers ─────────
+
+    private lateinit var saver: ScreensaverView
+    @Volatile private var lastSystems: List<Sys> = emptyList()
+    private val saverRecent = ArrayList<Scene>()
+    private var saverStarted = 0L
+    private var saverCooldownUntil = 0L
+    private var lastBusy = 0L
+    @Volatile private var lively = 0f
+
+    private fun whereLabel() = when (presence.state) {
+        PresenceTracker.State.HERE -> "at your desk"
+        PresenceTracker.State.AWAY -> "away"
+        PresenceTracker.State.UNKNOWN -> "no beacon"
+    }
+
+    /** The room's loudness, 0 … 1 on a log scale (quiet office ≈ 0, talking/music ≈ 0.5+), smoothed. */
+    private fun roomLevel(rms: Double) {
+        val v = (kotlin.math.log10((rms / 250).coerceAtLeast(1.0)) / kotlin.math.log10(40.0)).toFloat().coerceIn(0f, 1f)
+        saver.level += (v - saver.level) * (if (v > saver.level) 0.3f else 0.05f)
+        lively += (v - lively) * 0.002f
+    }
+
+    /**
+     * After five minutes with nothing going on it fades into a hologram scene, one per session, never the one
+     * it just showed. Anything at all (a snap, a tap, "Atlas", a card, Jon arriving) ends it. A scene runs at most
+     * 30 minutes before it hands over to a different one; while Jon's away, a session ends in a doze.
+     */
+    private fun tickSaver(n: Long, t: LocalDateTime, p: DayPhase, drowsy: Boolean) {
+        val busy = panel.visibility == View.VISIBLE || holo.visibility == View.VISIBLE || engine.busy != null ||
+            status.visibility == View.VISIBLE || momentBusy || p != DayPhase.AWAKE
+        if (busy) { lastBusy = n; if (saver.active) endSaver(); return }
+        if (saver.active) {
+            if (lastInteraction > saverStarted) { endSaver(); return }
+            val len = n - saverStarted
+            if (drowsy && len > 20 * 60_000) { endSaver(); saverCooldownUntil = n + 10 * 60_000; return }
+            if (len > 30 * 60_000) { saver.stop(); main.postDelayed({ if (!saver.active) beginSaver(LocalDateTime.now()) }, 1200) }
+            return
+        }
+        val idle = n - maxOf(lastInteraction, lastBusy)
+        if (n >= saverCooldownUntil && idle >= 5 * 60_000 && (!drowsy || n < awakeUntil || presence.awayFor(n) < 60 * 60_000)) beginSaver(t)
+    }
+
+    private fun beginSaver(t: LocalDateTime) {
+        val ctx = SceneContext(t, Weather.latest?.words, lastSystems.any { it.state == Sys.State.DOWN }, lively > 0.3f)
+        val s = ScenePicker.pick(ctx, saverRecent)
+        saverRecent += s; while (saverRecent.size > 4) saverRecent.removeAt(0)
+        saverStarted = now()
+        face.balanceUntil = 0
+        saver.start(s)
+    }
+
+    /** Ends a running screensaver. True if one was running (so the caller can treat the poke as just "wake up"). */
+    private fun endSaver(): Boolean {
+        if (!saver.active) return false
+        saver.stop()
+        saverCooldownUntil = now() + 60_000
+        lastBusy = now()
+        return true
+    }
+
     // ───────── Status hologram ─────────
 
     private fun runStatus() {
         val n = now()
         lastInteraction = n
+        endSaver()
         engine.busy = Mood.THINKING
         face.animate().alpha(0.12f).setDuration(400).start()
         holo.onDone = {
@@ -601,6 +669,7 @@ class MainActivity : Activity(), SensorEventListener {
         val n = now()
         lastInteraction = n
         when {
+            endSaver() -> { engine.notice(n); return }
             holo.visibility == View.VISIBLE -> { voice?.stop(); holo.close(); return }
             reminders.any { it.fired } -> {
                 reminders.removeAll { it.fired }; saveReminders()
@@ -818,6 +887,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun onWake() {
         val n = now()
         lastInteraction = n
+        endSaver()
         voice?.stop()
         engine.notice(n)
         engine.busy = Mood.LISTENING

@@ -332,3 +332,51 @@ class StarkTest {
         assertEquals(Sys.State.WARN, a.state); assertTrue(a.detail.contains("1 down"))
     }
 }
+
+class ScreensaverTest {
+    private fun ctx(t: java.time.LocalDateTime, wx: String? = null, down: Boolean = false, lively: Boolean = false) = SceneContext(t, wx, down, lively)
+
+    @org.junit.Test fun neverRepeatsTheLastTwo() {
+        val r = kotlin.random.Random(1)
+        val recent = ArrayList<Scene>()
+        repeat(200) {
+            val s = ScenePicker.pick(ctx(java.time.LocalDateTime.of(2026, 12, 1, 14, 0)), recent, r)
+            org.junit.Assert.assertFalse(s in recent.takeLast(2))
+            recent += s
+        }
+        org.junit.Assert.assertTrue(recent.toSet().size == Scene.values().size)
+    }
+
+    @org.junit.Test fun weightsFollowTheMoment() {
+        val dec = java.time.LocalDateTime.of(2026, 12, 3, 15, 30)
+        val w = ScenePicker.weights(ctx(dec, "snow", down = true))
+        org.junit.Assert.assertEquals(Scene.NETWORK, w.maxByOrNull { it.value }!!.key)
+        org.junit.Assert.assertTrue(w.getValue(Scene.WEATHER) > w.getValue(Scene.GLOBE))
+        org.junit.Assert.assertTrue(w.getValue(Scene.COUNTDOWN) > 2.0)
+        val june = ScenePicker.weights(ctx(java.time.LocalDateTime.of(2026, 6, 3, 10, 0)))
+        org.junit.Assert.assertTrue(june.getValue(Scene.SKY) < 1.0)
+    }
+
+    @org.junit.Test fun countdownTargets() {
+        val t = Countdown.next(java.time.LocalDateTime.of(2026, 12, 1, 14, 0))
+        org.junit.Assert.assertEquals("Christmas", t.name); org.junit.Assert.assertTrue(t.tree)
+        org.junit.Assert.assertEquals("New Year", Countdown.next(java.time.LocalDateTime.of(2026, 12, 26, 9, 0)).name)
+        val wk = Countdown.next(java.time.LocalDateTime.of(2026, 3, 4, 9, 0)) // a Wednesday
+        org.junit.Assert.assertEquals(java.time.DayOfWeek.FRIDAY, wk.at.dayOfWeek)
+        org.junit.Assert.assertEquals("2 days", Countdown.words(java.time.LocalDateTime.of(2026, 3, 4, 9, 0), wk.at))
+    }
+
+    @org.junit.Test fun astronomyIsRoughlyRight() {
+        // Sunset in Edinboro, early December: about 4:50 pm.
+        val ss = Sky.sunset(java.time.LocalDate.of(2026, 12, 1))
+        org.junit.Assert.assertEquals(16, ss.hour)
+        org.junit.Assert.assertTrue(ss.minute in 40..59)
+        // Polaris sits at about our latitude, due north.
+        val (alt, az) = Sky.altAz(2.530, 89.26, java.time.ZonedDateTime.of(2026, 12, 2, 1, 0, 0, 0, java.time.ZoneOffset.UTC))
+        org.junit.Assert.assertEquals(41.9, alt, 1.5)
+        org.junit.Assert.assertTrue(az < 3 || az > 357)
+        // Full moon of 2026-11-24 ≈ 0.5.
+        org.junit.Assert.assertEquals(0.5, Sky.moonPhase(java.time.ZonedDateTime.of(2026, 11, 24, 14, 0, 0, 0, java.time.ZoneOffset.UTC)), 0.04)
+        org.junit.Assert.assertEquals(500.0, ScreensaverView.haversine(41.874, -80.131, 41.874, -74.1), 30.0)
+    }
+}

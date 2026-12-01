@@ -23,6 +23,10 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
     /** Set when the whole screen is mirrored left-right, so "left" still means the viewer's left. */
     var mirroredX = false
     private var present = 0f
+    /** Screensaver avatar mode: where the eyes live in the scene (x, y as fractions of the screen, scale). Null = normal. */
+    var avatar: FloatArray? = null
+    private var av = 0f
+    private val avNow = floatArrayOf(0.5f, 0.46f, 1f)
     /** Seasonal touches: a Santa hat, snow drifting down the box. */
     var hat = false
     var snow = false
@@ -46,7 +50,7 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
     private val path = Path()
     private var running = false
 
-    init { setBackgroundColor(Color.BLACK) }
+    init { setBackgroundColor(Color.TRANSPARENT) }  // the root is black; screensaver scenes draw underneath
 
     override fun onAttachedToWindow() { super.onAttachedToWindow(); running = true; Choreographer.getInstance().postFrameCallback(this) }
     override fun onDetachedFromWindow() { running = false; super.onDetachedFromWindow() }
@@ -58,11 +62,16 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
         // Ease toward presenting / not presenting (~0.5 s), smoothstep so it starts and lands softly.
         present = (present + (if (presenting) 0.035f else -0.035f)).coerceIn(0f, 1f)
         val p = present * present * (3 - 2 * present)
-        val scale = 1f - 0.6f * p
+        // Avatar mode eases in over ~0.8 s and follows the scene's target smoothly as it moves.
+        av = (av + (if (avatar != null) 0.022f else -0.022f)).coerceIn(0f, 1f)
+        avatar?.let { t -> for (i in 0..2) avNow[i] += (t[i] - avNow[i]) * 0.08f }
+        val q = av * av * (3 - 2 * av)
+        val scale = (1f - 0.6f * p) * (1 - q) + avNow[2] * q
         val unit = min(W, H * 1.6f) * scale  // big eyes most of the time; small beside a card
-        val homeX = W / 2 + (if (mirroredX) 1 else -1) * (W / 2 - W * 0.19f) * p
+        val homeX = (W / 2 + (if (mirroredX) 1 else -1) * (W / 2 - W * 0.19f) * p) * (1 - q) + avNow[0] * W * q
+        val baseY = (H * 0.46f + H * 0.04f * p) * (1 - q) + avNow[1] * H * q
         val cx = homeX + f.lookX * W * 0.16f * scale
-        val cy = H * 0.46f + (H * 0.04f * p) + f.lookY * H * 0.14f * scale + f.bob * H * 0.02f * scale
+        val cy = baseY + f.lookY * H * 0.14f * scale + f.bob * H * 0.02f * scale
 
         val a = (255 * f.glow).toInt().coerceIn(0, 255)
         eye.color = Color.argb(a, Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor))
@@ -71,7 +80,7 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
         if (snow) drawSnow(c, W, H)
 
         c.save()
-        c.rotate(f.tilt, homeX, H / 2)
+        c.rotate(f.tilt, homeX, baseY)
         if (f.spiral != 0f) {
             drawSpiral(c, cx - unit * 0.19f, cy, unit * 0.13f, f.spiral)
             drawSpiral(c, cx + unit * 0.19f, cy, unit * 0.13f, -f.spiral)
@@ -103,7 +112,7 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
             text.textSize = unit * (0.05f + 0.03f * t)
             c.drawText("z", cx + unit * (0.34f + 0.06f * t), cy - unit * (0.12f + 0.14f * t), text)
         }
-        if (corner.isNotBlank() && p < 0.5f && System.currentTimeMillis() >= balanceUntil) {
+        if (corner.isNotBlank() && p < 0.5f && q < 0.3f && System.currentTimeMillis() >= balanceUntil) {
             small.textSize = H * 0.06f
             small.textAlign = if (mirroredX) Paint.Align.LEFT else Paint.Align.RIGHT
             c.drawText(corner, if (mirroredX) H * 0.05f else W - H * 0.05f, H * 0.1f, small)
