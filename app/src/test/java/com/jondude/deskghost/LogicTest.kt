@@ -1,0 +1,110 @@
+package com.jondude.deskghost
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.LocalDateTime
+import kotlin.random.Random
+
+class LogicTest {
+    private fun at(day: Int, h: Int, m: Int, s: Int = 0) = LocalDateTime.of(2026, 12, day, h, m, s) // Dec 1 2026 is a Tuesday
+
+    @Test fun dayArcFollowsTheWorkday() {
+        assertEquals(DayPhase.ASLEEP, DayArc.phase(at(1, 8, 4, 59)))
+        assertEquals(DayPhase.WAKING, DayArc.phase(at(1, 8, 5)))
+        assertEquals(DayPhase.AWAKE, DayArc.phase(at(1, 8, 6, 1)))
+        assertEquals(DayPhase.AWAKE, DayArc.phase(at(1, 16, 57, 59)))
+        assertEquals(DayPhase.WINDING_DOWN, DayArc.phase(at(1, 16, 58)))
+        assertEquals(DayPhase.ASLEEP, DayArc.phase(at(1, 17, 0)))
+        assertEquals(DayPhase.ASLEEP, DayArc.phase(at(5, 12, 0))) // Saturday
+    }
+
+    @Test fun edgesOfTheDay() {
+        assertTrue(DayArc.stirring(at(1, 8, 4, 30)))
+        assertFalse(DayArc.stirring(at(1, 8, 5, 30)))
+        assertTrue(DayArc.yawny(at(1, 16, 54)))
+        assertFalse(DayArc.yawny(at(1, 16, 50)))
+        assertTrue(DayArc.earlyWakeWindow(at(1, 7, 45)))
+        assertFalse(DayArc.earlyWakeWindow(at(5, 7, 45)))
+    }
+
+    @Test fun energyDipsMidAfternoon() {
+        assertTrue(DayArc.energy(at(1, 11, 30)) > DayArc.energy(at(1, 15, 0)))
+        assertTrue(DayArc.energy(at(1, 15, 45)) > DayArc.energy(at(1, 15, 0)))
+        assertTrue(DayArc.energy(at(1, 16, 58)) < 0.5f)
+    }
+
+    @Test fun morningCardOncePerDay() {
+        assertTrue(DayArc.morningCardDue(at(1, 8, 5, 10), ""))
+        assertFalse(DayArc.morningCardDue(at(1, 8, 5, 10), "2026-12-01"))
+        assertFalse(DayArc.morningCardDue(at(1, 13, 0), ""))
+    }
+
+    @Test fun aBangStartlesThenHabituates() {
+        val s = SoundSense()
+        repeat(300) { s.feed(200.0) }
+        assertEquals(SoundEvent.STARTLE, s.feed(9000.0))
+        repeat(40) { s.feed(200.0) }
+        val second = s.feed(9000.0)
+        repeat(40) { s.feed(200.0) }
+        val third = s.feed(9000.0)
+        repeat(40) { s.feed(200.0) }
+        val fourth = s.feed(9000.0)
+        // After a few bangs it stops flinching at the same noise.
+        assertTrue(listOf(second, third, fourth).any { it != SoundEvent.STARTLE })
+    }
+
+    @Test fun steadySoundIsMusic() {
+        val s = SoundSense()
+        repeat(300) { s.feed(200.0) }
+        val events = (0 until 80).map { s.feed(if (it % 2 == 0) 1200.0 else 1000.0) }
+        assertTrue(events.contains(SoundEvent.MUSIC))
+    }
+
+    @Test fun quietRoomIsEmpty() {
+        val s = SoundSense()
+        repeat(20 * 60 * 10 + 5) { s.feed(150.0) }
+        assertTrue(s.roomEmpty)
+        s.feed(5000.0)
+        assertFalse(s.roomEmpty)
+    }
+
+    @Test fun localCommands() {
+        assertTrue(Brain.local("do a trick") is Reply.DoTrick)
+        assertEquals(Trick.WINK, (Brain.local("Atlas wink at me") as Reply.DoTrick).trick)
+        assertEquals(Trick.CROSS, (Brain.local("cross your eyes") as Reply.DoTrick).trick)
+        assertEquals(Trick.SPIRAL, (Brain.local("get dizzy") as Reply.DoTrick).trick)
+        assertEquals(Reply.Cheer, Brain.local("thanks Atlas"))
+        assertEquals(Reply.Update, Brain.local("update"))
+        assertNull(Brain.local("what's on my calendar this afternoon"))
+        assertTrue(Brain.wantsHermes("remember that the PDU ships Friday"))
+        assertFalse(Brain.wantsHermes("how far is the moon"))
+    }
+
+    @Test fun officeNodePick() {
+        assertEquals(8645, OfficeNode.pick(listOf(8643 to "{\"node\":\"car\"}", 8644 to "{\"ok\":true}", 8645 to "{\"node\":\"office\"}")))
+        assertEquals(8644, OfficeNode.pick(listOf(8643 to "ok", 8644 to "ok")))
+        assertNull(OfficeNode.pick(listOf(8643 to "ok")))
+        assertNull(OfficeNode.pick(emptyList()))
+    }
+
+    @Test fun replyParsing() {
+        assertEquals("hi", Brain.parse("{\"choices\":[{\"message\":{\"content\":\" hi \"}}]}"))
+        assertEquals("yo", Brain.parse("{\"reply\":\"yo\"}"))
+        assertEquals("plain", Brain.parse("plain"))
+    }
+
+    @Test fun faceEngineRunsThroughEverything() {
+        val e = FaceEngine(Random(1))
+        var t = 1_000_000L
+        for (trick in Trick.values()) { e.perform(trick, t); repeat(300) { t += 16; e.tick(t) } }
+        e.phase = DayPhase.ASLEEP
+        val f = e.tick(t + 16)
+        assertTrue(f.zzz)
+        assertEquals(0f, f.left.open, 0.001f)
+        e.busy = Mood.LISTENING
+        assertTrue(e.tick(t + 32).left.open > 0.5f) // it answers even when asleep
+    }
+}

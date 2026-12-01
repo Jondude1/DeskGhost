@@ -1,0 +1,96 @@
+package com.jondude.deskghost
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import kotlin.math.sqrt
+
+/**
+ * One mic, two jobs. The "Atlas" keyword spotter (sherpa-onnx, on the phone) runs on the audio, and the
+ * same 100 ms blocks give the room's loudness to [SoundSense]. Only the level is used; no audio is kept
+ * or sent anywhere. On a wake it lets go of the mic so speech recognition can have it, then waits for [resume].
+ */
+class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, private val onWake: () -> Unit) {
+    @Volatile var status = "starting"; private set
+    @Volatile private var running = false
+    @Volatile private var paused = false
+    private var thread: Thread? = null
+    private var spotter: KeywordSpotter? = null
+
+    fun start() {
+        if (running) return
+        running = true; paused = false
+        thread = Thread({ loop() }, "deskghost-ears").also { it.isDaemon = true; it.start() }
+    }
+
+    fun stop() { running = false; thread?.interrupt(); thread = null; status = "off" }
+    fun resume() { paused = false }
+
+    private fun spotter(): KeywordSpotter? = spotter ?: try {
+        KeywordSpotter(
+            ctx.assets,
+            KeywordSpotterConfig(
+                featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                modelConfig = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = "kws/encoder.int8.onnx", decoder = "kws/decoder.int8.onnx", joiner = "kws/joiner.int8.onnx"
+                    ),
+                    tokens = "kws/tokens.txt", numThreads = 1, modelType = "zipformer2"
+                ),
+                keywordsFile = "kws/keywords.txt", keywordsScore = 1.0f, keywordsThreshold = 0.1f, numTrailingBlanks = 1
+            )
+        ).also { spotter = it }
+    } catch (e: Throwable) {
+        status = "wake word unavailable: ${e.message}"
+        null
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun loop() {
+        while (running) {
+            if (paused) { nap(200); continue }
+            val kws = spotter() ?: run { nap(10_000); null } ?: continue
+            val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val rec = try {
+                AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 3200) * 2)
+            } catch (_: Exception) { null }
+            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec?.release(); status = "mic busy"; nap(3000); continue
+            }
+            val stream = kws.createStream()
+            val buf = ShortArray(1600)
+            var heard = false
+            try {
+                rec.startRecording()
+                status = "listening"
+                while (running && !paused && !heard) {
+                    val n = rec.read(buf, 0, buf.size)
+                    if (n <= 0) { nap(50); continue }
+                    var sum = 0.0
+                    for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
+                    onLevel(sqrt(sum / n))
+                    stream.acceptWaveform(FloatArray(n) { buf[it] / 32768f }, 16000)
+                    while (kws.isReady(stream)) {
+                        kws.decode(stream)
+                        if (kws.getResult(stream).keyword.isNotBlank()) { kws.reset(stream); heard = true }
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { rec.stop() } catch (_: Exception) {}
+                rec.release()
+                stream.release()
+            }
+            if (heard) { paused = true; status = "woke"; onWake() }
+        }
+    }
+
+    private fun nap(ms: Long) { try { Thread.sleep(ms) } catch (_: InterruptedException) {} }
+}

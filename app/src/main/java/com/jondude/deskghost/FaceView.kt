@@ -1,0 +1,122 @@
+package com.jondude.deskghost
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.view.Choreographer
+import android.view.View
+import kotlin.math.min
+
+/**
+ * Draws the eyes, RoboEyes style: two glowing rounded rectangles on black, with eyelids cut out of them
+ * for tired, angry and happy, plus the extras (spiral, sweat, sleep z's, weather glyph in the corner).
+ */
+class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.FrameCallback {
+    var eyeColor = Color.rgb(120, 230, 255)
+    /** Small corner status: weather glyph + temperature, e.g. "☀ 41°". */
+    var corner: String = ""
+
+    private val eye = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val lid = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val small = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.RIGHT; color = Color.argb(150, 180, 200, 210) }
+    private val r = RectF()
+    private val path = Path()
+    private var running = false
+
+    init { setBackgroundColor(Color.BLACK) }
+
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); running = true; Choreographer.getInstance().postFrameCallback(this) }
+    override fun onDetachedFromWindow() { running = false; super.onDetachedFromWindow() }
+    override fun doFrame(frameTimeNanos: Long) { if (running) { invalidate(); Choreographer.getInstance().postFrameCallback(this) } }
+
+    override fun onDraw(c: Canvas) {
+        val f = engine.tick(System.currentTimeMillis())
+        val W = width.toFloat(); val H = height.toFloat()
+        val unit = min(W, H * 1.6f)       // eye sizes scale with the short side, wide screens get room
+        val cx = W / 2 + f.lookX * W * 0.16f
+        val cy = H * 0.46f + f.lookY * H * 0.14f + f.bob * H * 0.02f
+
+        val a = (255 * f.glow).toInt().coerceIn(0, 255)
+        eye.color = Color.argb(a, Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor))
+        glow.color = Color.argb((a * 0.18f).toInt(), Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor))
+
+        c.save()
+        c.rotate(f.tilt, W / 2, H / 2)
+        if (f.spiral != 0f) {
+            drawSpiral(c, cx - unit * 0.19f, cy, unit * 0.13f, f.spiral)
+            drawSpiral(c, cx + unit * 0.19f, cy, unit * 0.13f, -f.spiral)
+        } else {
+            drawEye(c, f.left, cx, cy, unit, f, left = true)
+            drawEye(c, f.right, cx, cy, unit, f, left = false)
+        }
+        c.restore()
+
+        if (f.sweat) {
+            text.color = Color.argb(a, 140, 200, 255); text.textSize = unit * 0.08f
+            c.drawText("💧", cx + unit * 0.36f, cy - unit * 0.2f, text)
+        }
+        if (f.zzz) {
+            val t = (System.currentTimeMillis() % 3000) / 3000f
+            text.color = Color.argb((110 * (1 - t)).toInt(), 160, 190, 220)
+            text.textSize = unit * (0.05f + 0.03f * t)
+            c.drawText("z", cx + unit * (0.34f + 0.06f * t), cy - unit * (0.12f + 0.14f * t), text)
+        }
+        if (corner.isNotBlank()) {
+            small.textSize = H * 0.045f
+            c.drawText(corner, W - H * 0.04f, H * 0.075f, small)
+        }
+    }
+
+    private fun drawEye(c: Canvas, e: Eye, cx: Float, cy: Float, unit: Float, f: FaceFrame, left: Boolean) {
+        val w = e.w * unit; val fullH = e.h * unit
+        val h = (fullH * e.open).coerceAtLeast(unit * 0.012f)
+        val x = cx + e.dx * unit
+        r.set(x - w / 2, cy - h / 2, x + w / 2, cy + h / 2)
+        val rad = min(e.radius * unit, h / 2)
+        // Soft glow behind the eye.
+        val g = unit * 0.025f
+        c.drawRoundRect(RectF(r.left - g, r.top - g, r.right + g, r.bottom + g), rad + g, rad + g, glow)
+        c.drawRoundRect(r, rad, rad, eye)
+        if (e.open < 0.2f) return
+
+        // Tired: a lid drooping from the outer top corner. Angry: from the inner top corner.
+        val outerX = if (left) r.left else r.right
+        val innerX = if (left) r.right else r.left
+        if (f.tiredLid > 0.01f) {
+            val d = fullH * 0.5f * f.tiredLid
+            path.reset(); path.moveTo(outerX, r.top - 1); path.lineTo(innerX, r.top - 1); path.lineTo(outerX, r.top + d * 1.6f); path.close()
+            c.drawPath(path, lid)
+            c.drawRect(r.left - 1, r.top - 1, r.right + 1, r.top + d * 0.35f, lid)
+        }
+        if (f.angryLid > 0.01f) {
+            val d = fullH * 0.5f * f.angryLid
+            path.reset(); path.moveTo(innerX, r.top - 1); path.lineTo(outerX, r.top - 1); path.lineTo(innerX, r.top + d * 1.6f); path.close()
+            c.drawPath(path, lid)
+        }
+        // Happy: a cheek rising from below, leaving an upturned crescent.
+        if (f.happyLid > 0.01f) {
+            val up = fullH * 0.55f * f.happyLid
+            c.drawRoundRect(RectF(r.left - w * 0.1f, r.bottom - up, r.right + w * 0.1f, r.bottom + fullH), rad * 1.6f, rad * 1.6f, lid)
+        }
+    }
+
+    private fun drawSpiral(c: Canvas, x: Float, y: Float, rad: Float, rot: Float) {
+        eye.style = Paint.Style.STROKE; eye.strokeWidth = rad * 0.16f; eye.strokeCap = Paint.Cap.ROUND
+        path.reset()
+        var first = true
+        for (i in 0..160) {
+            val t = i / 160f
+            val ang = Math.toRadians((t * 900 + rot).toDouble())
+            val rr = rad * t
+            val px = x + (rr * Math.cos(ang)).toFloat(); val py = y + (rr * Math.sin(ang)).toFloat()
+            if (first) { path.moveTo(px, py); first = false } else path.lineTo(px, py)
+        }
+        c.drawPath(path, eye)
+        eye.style = Paint.Style.FILL
+    }
+}
