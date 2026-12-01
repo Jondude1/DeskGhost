@@ -301,13 +301,14 @@ class StarkTest {
     private val snap = listOf(3000.0 * 3000 to 0.45, 600.0 * 600 to 0.3, 250.0 * 250 to 0.1)
     private val quiet = List(80) { 200.0 * 200 to 0.1 }
 
-    @Test fun oneSnapWakesTwoSnapsUpdate() {
+    @Test fun snapsAreCounted() {
         val d = SnapDetector()
         var (o, t) = frames(d, room, 0)
         assertTrue(o.isEmpty())
+        val gap = List(25) { 200.0 * 200 to 0.1 }
         val one = frames(d, snap + quiet, t); assertEquals(listOf(1), one.first); t = one.second
-        val two = frames(d, snap + List(25) { 200.0 * 200 to 0.1 } + snap + quiet, t)
-        assertEquals(listOf(2), two.first)
+        val two = frames(d, snap + gap + snap + quiet, t); assertEquals(listOf(2), two.first); t = two.second
+        val three = frames(d, snap + gap + snap + gap + snap + quiet, t); assertEquals(listOf(3), three.first)
     }
 
     @Test fun talkingIsNotASnap() {

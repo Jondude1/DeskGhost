@@ -18,7 +18,7 @@ import kotlin.math.sqrt
  * or sent anywhere. On a wake it lets go of the mic so speech recognition can have it, then waits for [resume].
  */
 class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, private val onWake: () -> Unit,
-           private val onDoubleSnap: () -> Unit = {}) {
+           private val onSnaps: (Int) -> Unit = {}) {
     private val snaps = SnapDetector()
     private var clock = 0L
     @Volatile var status = "starting"; private set
@@ -90,7 +90,7 @@ class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, priv
                     for (i in 0 until n) sum += buf[i].toDouble() * buf[i]
                     val rms = sqrt(sum / n)
                     onLevel(rms)
-                    // Snaps: one wakes it like "Atlas", two check for an update.
+                    // Snaps: two start listening like "Atlas"; one and three are handled by the app.
                     var f = 0
                     while (f + 160 <= n) {
                         var es = 0.0; var ds = 0.0
@@ -101,9 +101,9 @@ class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, priv
                         val e = es / 160
                         val hf = if (es > 0) (ds / (4 * es)).coerceIn(0.0, 1.0) else 0.0
                         clock += 10
-                        when (snaps.feed(e, hf, clock)) {
-                            1 -> heard = true
-                            2 -> onDoubleSnap()
+                        when (val k = snaps.feed(e, hf, clock)) {
+                            2 -> heard = true
+                            1, 3 -> onSnaps(k)
                         }
                         f += 160
                     }

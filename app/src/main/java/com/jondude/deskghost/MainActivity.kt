@@ -400,7 +400,7 @@ class MainActivity : Activity(), SensorEventListener {
         ears = Ears(applicationContext,
             onLevel = { rms -> val e = sound.feed(rms); if (e != SoundEvent.NONE) main.post { onSound(e) } },
             onWake = { main.post { onWake() } },
-            onDoubleSnap = { main.post { onDoubleSnap() } }
+            onSnaps = { k -> main.post { if (k == 1) onSnapWake() else onTripleSnap() } }
         ).also { it.start() }
     }
 
@@ -487,7 +487,11 @@ class MainActivity : Activity(), SensorEventListener {
 
         // Dim the screen while it sleeps.
         val lp = window.attributes
-        val want = if (p == DayPhase.ASLEEP || dozing) 0.03f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        val want = when {
+            n < brightUntil -> 1f
+            p == DayPhase.ASLEEP || dozing -> 0.03f
+            else -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
         if (lp.screenBrightness != want) { lp.screenBrightness = want; window.attributes = lp }
 
         // Weather in the corner, refreshed now and then.
@@ -586,8 +590,22 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
-    /** Two snaps: check for an update, and install it if there is one. */
-    private fun onDoubleSnap() {
+    /** Full brightness until then (one snap). */
+    private var brightUntil = 0L
+
+    /** One snap: wide awake, screen at full brightness, for the next half hour. */
+    private fun onSnapWake() {
+        val n = now()
+        lastInteraction = n
+        val wasAsleep = sleepingNow()
+        napUntil = 0; awakeUntil = n + 30 * 60_000; brightUntil = n + 30 * 60_000
+        tickDay()
+        if (wasAsleep) main.postDelayed({ engine.hear(SoundEvent.STARTLE, now()) }, 150)
+        else { engine.notice(n); engine.glance(0f, 0f, n, 1500) }
+    }
+
+    /** Three snaps: check for an update, and install it if there is one. */
+    private fun onTripleSnap() {
         if (engine.busy != null || updating) return
         val n = now()
         lastInteraction = n
