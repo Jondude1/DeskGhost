@@ -392,7 +392,6 @@ class MainActivity : Activity(), SensorEventListener {
         planner.holdOff(n, 10, 20)
         val c = clockNow()
         work.execute { Hub.atDesk(); Hub.report("Desk", "Jon got to his desk at $c.", key = "desk-presence") }
-        lastInteraction = n
         if (effectivePhase(t) == DayPhase.AWAKE && (awayFor >= 30 * 60_000 || Prefs.lastArrivalDate != t.toLocalDate().toString())) welcomeQuestion(awayFor)
         if (awayFor >= 5 * 60_000 && effectivePhase(t) != DayPhase.ASLEEP && engine.busy == null) {
             engine.glance(0f, 0f, n, 1200)
@@ -421,7 +420,7 @@ class MainActivity : Activity(), SensorEventListener {
         if (e == SoundEvent.LAUGH && n - lastJokeAt < 25_000 && lastJoke.isNotBlank()) {
             // It got a laugh. It'll remember that one.
             logDay { it.copy(laughs = it.laughs + 1, laughedAt = lastJoke) }
-            lastJoke = ""; lastInteraction = n
+            lastJoke = ""
             main.postDelayed({ engine.cheer(now()) }, 300)
         }
         engine.hear(e, n)
@@ -592,7 +591,8 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     /**
-     * After five minutes with nothing going on it fades into a hologram scene, one per session, never the one
+     * After five minutes without Jon directly interacting (a snap, a tap or knock, "Atlas", a card; room noise
+     * and him coming and going don't count) it fades into a hologram scene, one per session, never the one
      * it just showed. Anything at all (a snap, a tap, "Atlas", a card, Jon arriving) ends it. A scene runs at most
      * 30 minutes before it hands over to a different one; while Jon's away, a session ends in a doze.
      */
