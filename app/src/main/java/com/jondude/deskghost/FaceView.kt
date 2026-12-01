@@ -45,9 +45,9 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
         // Ease toward presenting / not presenting (~0.5 s), smoothstep so it starts and lands softly.
         present = (present + (if (presenting) 0.035f else -0.035f)).coerceIn(0f, 1f)
         val p = present * present * (3 - 2 * present)
-        val scale = 1f - 0.72f * p
+        val scale = 1f - 0.6f * p
         val unit = min(W, H * 1.6f) * scale  // big eyes most of the time; small beside a card
-        val homeX = W / 2 + (if (mirroredX) 1 else -1) * (W / 2 - W * 0.105f) * p
+        val homeX = W / 2 + (if (mirroredX) 1 else -1) * (W / 2 - W * 0.19f) * p
         val cx = homeX + f.lookX * W * 0.16f * scale
         val cy = H * 0.46f + (H * 0.04f * p) + f.lookY * H * 0.14f * scale + f.bob * H * 0.02f * scale
 

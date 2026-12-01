@@ -38,6 +38,8 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     /** True while the card on screen is the live listening/answer card for a conversation. */
     private var talkCard = false
+    /** Listening for a follow-up question after an answer, without the wake word. */
+    private var inFollowUp = false
     /** Cards waiting their turn, so nothing gets cut off mid-read. */
     private val queue = ArrayDeque<Card>()
     private var ears: Ears? = null
@@ -88,11 +90,11 @@ class MainActivity : Activity() {
         applyMirror()
     }
 
-    /** The card takes nearly the whole screen; the eyes keep a small strip on the viewer's left. */
+    /** The card takes the viewer's right ~60%; the eyes keep the rest, with room to look around. */
     private fun layoutPanel() {
         val w = root.width; if (w == 0) return
         val lp = panel.layoutParams as FrameLayout.LayoutParams
-        val want = (w * 0.79f).toInt()
+        val want = (w * 0.62f).toInt()
         val g = if (mirroredX()) Gravity.START else Gravity.END
         if (lp.width != want || lp.gravity != g) {
             lp.width = want; lp.gravity = g
@@ -139,6 +141,7 @@ class MainActivity : Activity() {
 
     /** Slide it out, then the eyes grow back, unless another card is waiting. */
     private fun dismissCard() {
+        if (inFollowUp) { recognizer?.cancel(); endFollowUp() }
         talkCard = false
         main.removeCallbacks(dismissRunnable)
         panel.hide {
@@ -314,7 +317,23 @@ class MainActivity : Activity() {
         main.postDelayed({ listen() }, 400)
     }
 
-    private fun listen() {
+    /** After an answer: keep listening a few seconds for a follow-up, with a quiet hint on the card. */
+    private fun startFollowUp() {
+        if (ears == null || isFinishing) { doneTalking(); return }
+        inFollowUp = true
+        engine.busy = Mood.LISTENING
+        panel.footer("Listening for a follow-up…")
+        main.postDelayed({ if (inFollowUp) listen(followUp = true) }, 700)
+    }
+
+    private fun endFollowUp() {
+        if (!inFollowUp) return
+        inFollowUp = false
+        panel.footer("")
+        doneTalking()
+    }
+
+    private fun listen(followUp: Boolean = false) {
         recognizer?.destroy()
         val r = if (Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this))
             SpeechRecognizer.createOnDeviceSpeechRecognizer(this) else SpeechRecognizer.createSpeechRecognizer(this)
@@ -325,13 +344,19 @@ class MainActivity : Activity() {
             }
             override fun onResults(b: Bundle?) {
                 val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
-                if (text.isBlank()) done("", "I didn't catch that.", 4) else handle(text)
+                if (followUp) {
+                    if (text.isBlank()) endFollowUp() else { inFollowUp = false; talkCard = true; handle(text) }
+                } else if (text.isBlank()) done("", "I didn't catch that.", 4) else handle(text)
             }
             override fun onError(error: Int) {
+                // A quiet follow-up window just ends; the answer stays up for its normal time.
+                if (followUp) { endFollowUp(); return }
                 done("", if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) "I didn't catch that." else "My ears hiccuped ($error).", 4)
             }
             override fun onReadyForSpeech(p: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
+            override fun onBeginningOfSpeech() {
+                if (followUp) { main.removeCallbacks(dismissRunnable); talkCard = true; panel.footer("") }
+            }
             override fun onRmsChanged(v: Float) {}
             override fun onBufferReceived(b: ByteArray?) {}
             override fun onEndOfSpeech() { engine.busy = Mood.THINKING }
@@ -340,7 +365,9 @@ class MainActivity : Activity() {
         r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US"))
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L))
     }
 
     private fun handle(text: String) {
@@ -360,7 +387,11 @@ class MainActivity : Activity() {
     private fun apply(reply: Reply, img: android.graphics.Bitmap? = null) {
         val n = now()
         when (reply) {
-            is Reply.Card -> { doneTalking(); present(Card(reply.title, reply.body, img, lastAsked)) }
+            is Reply.Card -> {
+                val conversational = talkCard
+                present(Card(reply.title, reply.body, img, lastAsked))
+                if (conversational) startFollowUp() else doneTalking()
+            }
             is Reply.DoTrick -> { doneTalking(); closeTalk(); main.postDelayed({ engine.perform(reply.trick, now()) }, 500) }
             Reply.Cheer -> { doneTalking(); closeTalk(); main.postDelayed({ engine.cheer(now()) }, 500) }
             Reply.Cancel -> { doneTalking(); closeTalk() }

@@ -28,6 +28,7 @@ class CardPanel(ctx: Context) : FrameLayout(ctx) {
     private val title = TextView(ctx)
     private val image = ImageView(ctx)
     private val body = TextView(ctx)
+    private val footer = TextView(ctx)
     /** Set when the whole screen is mirrored left-right, so "from the right" still means the viewer's right. */
     var mirroredX = false
     val showing get() = visibility == View.VISIBLE && translationX == 0f
@@ -56,6 +57,9 @@ class CardPanel(ctx: Context) : FrameLayout(ctx) {
         box.addView(title, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4f).toInt() })
         box.addView(image, LinearLayout.LayoutParams(-1, 0, 1.2f).apply { topMargin = dp(10f).toInt() })
         box.addView(body, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8f).toInt() })
+        footer.setTextColor(Color.argb(200, 120, 230, 255)); footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        footer.visibility = View.GONE
+        box.addView(footer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6f).toInt() })
         addView(box, LayoutParams(-1, -1))
     }
 
@@ -66,10 +70,18 @@ class CardPanel(ctx: Context) : FrameLayout(ctx) {
         box.animate().alpha(0f).setDuration(120).withEndAction { fill(c); box.animate().alpha(1f).setDuration(180).start() }.start()
     }
 
+    /** A small line at the bottom of the card, e.g. "Listening for a follow-up…"; blank hides it. */
+    fun footer(text: String) {
+        footer.text = text
+        if (text.isBlank()) footer.animate().alpha(0f).setDuration(200).withEndAction { footer.visibility = View.GONE }.start()
+        else { footer.alpha = 0f; footer.visibility = View.VISIBLE; footer.animate().alpha(1f).setDuration(250).start() }
+    }
+
     /** Live text while listening, without any animation. */
     fun live(text: String) { body.text = text }
 
     private fun fill(c: Card) {
+        footer.visibility = View.GONE
         asked.text = if (c.asked.isBlank()) "" else "“${c.asked}”"
         asked.visibility = if (c.asked.isBlank()) View.GONE else View.VISIBLE
         title.text = c.title
