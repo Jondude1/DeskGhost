@@ -16,7 +16,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /** One thing to present: a short heading, the main text, optionally a picture, and what Jon asked. */
-data class Card(val title: String, val body: String, val image: Bitmap? = null, val asked: String = "")
+data class Card(val title: String, val body: String, val image: Bitmap? = null, val asked: String = "", val art: List<FloatArray>? = null)
 
 /**
  * The card that slides in from the viewer's right while the eyes step aside. Big, high-contrast text
@@ -86,12 +86,14 @@ class CardPanel(ctx: Context) : FrameLayout(ctx) {
         asked.visibility = if (c.asked.isBlank()) View.GONE else View.VISIBLE
         title.text = c.title
         title.visibility = if (c.title.isBlank()) View.GONE else View.VISIBLE
-        image.setImageBitmap(c.image)
-        image.visibility = if (c.image == null) View.GONE else View.VISIBLE
+        if (c.art != null) image.setImageDrawable(StrokeDrawable(c.art).also { it.start() }) else image.setImageBitmap(c.image)
+        val pic = c.image != null || c.art != null
+        image.visibility = if (pic) View.VISIBLE else View.GONE
+        (image.layoutParams as LinearLayout.LayoutParams).weight = if (c.art != null && c.body.isBlank()) 3f else 1.2f
         body.text = c.body
         body.visibility = if (c.body.isBlank()) View.GONE else View.VISIBLE
         // With a picture, the text gets less room; without, it fills the card.
-        (body.layoutParams as LinearLayout.LayoutParams).weight = if (c.image == null) 1f else 0.5f
+        (body.layoutParams as LinearLayout.LayoutParams).weight = if (!pic) 1f else 0.5f
     }
 
     fun show(c: Card) {
@@ -122,6 +124,7 @@ class CardPanel(ctx: Context) : FrameLayout(ctx) {
         /** On screen 5–10 s: longer for more words or a picture. */
         fun secondsFor(c: Card): Long {
             val words = (c.title + " " + c.body).split(Regex("\\s+")).count { it.isNotBlank() }
+            if (c.art != null) return 12 // time to watch it draw, then admire it
             return (5 + words / 6 + (if (c.image != null) 2 else 0)).toLong().coerceIn(5, 10)
         }
     }

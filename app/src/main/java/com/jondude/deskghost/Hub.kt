@@ -18,6 +18,16 @@ object Hub {
         post("/atlas/log", JSONObject().put("speaker", speaker).put("text", text).put("device", "desk"))
     }
 
+    /** Same as log(), off the main thread. */
+    fun logAsync(speaker: String, text: String) { Thread { try { log(speaker, text) } catch (_: Exception) {} }.start() }
+
+    /** Blocking. Which device ATLAS last saw Jon on ("glasses", "earbuds", "phone", "desk"…) and when (ms), or null. */
+    fun where(): Pair<String, Long>? {
+        val r = Net.get("$OBELISK_HUB/atlas/presence")
+        if (r.code !in 200..299) return null
+        return try { val o = JSONObject(r.body); o.optString("device") to (o.optDouble("since") * 1000).toLong() } catch (_: Exception) { null }
+    }
+
     fun atDesk() = post("/atlas/presence", JSONObject().put("device", "desk"))
 
     /** A hub report. [key] replaces DeskGhost's earlier report with the same key. True if the hub took it. */

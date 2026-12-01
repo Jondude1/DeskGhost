@@ -38,6 +38,20 @@ object Prefs {
         get() = sp.getString("reminders", "[]") ?: "[]"
         set(v) { sp.edit().putString("reminders", v).apply() }
 
+    /** Recent things it said on its own (titles, jokes), so it doesn't repeat itself. JSON array. */
+    var momentLog: String
+        get() = sp.getString("moment_log", "[]") ?: "[]"
+        set(v) { sp.edit().putString("moment_log", v).apply() }
+
+    private fun str(k: String, d: String = "") = sp.getString(k, d) ?: d
+    private fun put(k: String, v: String) = sp.edit().putString(k, v).apply()
+    var dayLog: String get() = str("day_log", "{}"); set(v) = put("day_log", v)
+    var curiosity: String get() = str("curiosity", "{}"); set(v) = put("curiosity", v)
+    var sketches: String get() = str("sketches", "[]"); set(v) = put("sketches", v)
+    /** What it dreamed about last night, told the next morning. */
+    var lastDream: String get() = str("last_dream"); set(v) = put("last_dream", v)
+    var lastArrivalDate: String get() = str("last_arrival"); set(v) = put("last_arrival", v)
+
     var lastMorningCard: String
         get() = sp.getString("last_morning", "") ?: ""
         set(v) { sp.edit().putString("last_morning", v).apply() }

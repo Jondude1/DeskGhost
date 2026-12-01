@@ -208,3 +208,85 @@ class OfficeSensesTest {
         repeat(200) { assertEquals(LightSense.Change.NONE, dim.feed(1f, it * 1000L)) }
     }
 }
+
+class MomentsTest {
+    @Test fun plannerSpacesThingsOutAndVaries() {
+        val p = MomentPlanner(Random(7))
+        assertFalse(p.due(0, "d1")) // first call just schedules, 12–25 min out
+        assertTrue(p.nextAt in 12 * 60_000L..25 * 60_000L)
+        assertTrue(p.due(p.nextAt, "d1"))
+        var last: MomentKind? = null
+        var checkins = 0
+        repeat(MomentPlanner.DAILY_CAP) {
+            val k = p.pick(canAsk = true)
+            assertTrue(k != last); last = k
+            if (k == MomentKind.CHECKIN) checkins++
+            val before = p.nextAt
+            p.did(k, before)
+            assertTrue(p.nextAt - before in 20 * 60_000L..55 * 60_000L)
+        }
+        assertTrue(checkins <= 2)
+        assertFalse(p.due(Long.MAX_VALUE / 2, "d1")) // capped for the day
+        assertTrue(p.due(Long.MAX_VALUE / 2, "d2")) // a new day resets it
+        repeat(30) { assertTrue(p.pick(canAsk = false) != MomentKind.CHECKIN) }
+    }
+
+    @Test fun drawingsAreParsedSafely() {
+        val o = Moments.jsonIn("Sure! ```json\n{\"title\":\"I drew you a cat\",\"strokes\":[[[10,10],[20,20],[30,10]],[[40,40],[50,50],[60,40],[70,70],[80,60]],[[1,2]]]}\n```")!!
+        val s = Moments.strokes(o.getJSONArray("strokes"))!!
+        assertEquals(2, s.size) // the one-point stroke is dropped
+        assertNull(Moments.strokes(org.json.JSONArray("[[[1,1],[2,2]]]")))
+        assertNull(Moments.jsonIn("no json here"))
+    }
+
+    @Test fun remarksFitTheMoment() {
+        val m = Moments.remark(130, java.time.DayOfWeek.TUESDAY, 10, 0.9f, null, null, Random(1))!!
+        assertTrue(m.title.isNotBlank())
+        val snow = (1..20).map { Moments.remark(5, java.time.DayOfWeek.TUESDAY, 10, 0.9f, "Light snow", "Overcast", Random(it))!! }
+        assertTrue(snow.any { it.title == "Look outside" })
+    }
+
+    @Test fun momentCommands() {
+        assertTrue(Brain.local("draw me something") == Reply.DoMoment(MomentKind.DRAWING))
+        assertTrue(Brain.local("tell me a joke") == Reply.DoMoment(MomentKind.JOKE))
+        assertTrue(Brain.local("surprise me") == Reply.DoMoment(null))
+        assertTrue(Brain.local("shh") is Reply.Hush)
+    }
+}
+
+class LifeTest {
+    @Test fun diaryReadsNaturally() {
+        val d = DayLog("2026-12-01", listOf("a fox", "a lighthouse"), jokes = 2, laughs = 1, longestSitMs = 3 * 3_600_000L)
+        assertEquals("Today I drew a fox and a lighthouse, told you 2 jokes (you laughed at one), and watched you sit 3 hours straight. Same time tomorrow.",
+            Diary.text(d, java.time.DayOfWeek.TUESDAY))
+        assertEquals("Quiet one today. Have a good weekend.", Diary.text(DayLog(), java.time.DayOfWeek.FRIDAY))
+        assertEquals(d, DayLog.parse(d.json()))
+        val h = Diary.handoff(d.copy(hereMs = 6 * 3_600_000L, laughedAt = "Why did the PDU…", answer = "it asked \"How's the day going?\" and he said \"long\""))
+        assertTrue(h.contains("6 hours") && h.contains("laughed") && h.contains("long"))
+    }
+
+    @Test fun curiosityCountsDaysAndResetsWeekly() {
+        val mon = java.time.LocalDate.of(2026, 11, 30)
+        val c = Curiosity(Curiosity.weekOf(mon), "deep-sea squid", 1, mon.toString())
+        assertEquals(1, c.dayFor(mon))
+        assertEquals(2, c.dayFor(mon.plusDays(1)))
+        assertEquals(1, c.dayFor(mon.plusDays(7)))
+        assertEquals(c, Curiosity.parse(c.json()))
+    }
+
+    @Test fun dressedForTheSeason() {
+        assertTrue(Seasons.look(java.time.LocalDate.of(2026, 12, 25), false).hat)
+        assertTrue(Seasons.look(java.time.LocalDate.of(2026, 12, 3), false).snow)
+        assertFalse(Seasons.look(java.time.LocalDate.of(2026, 6, 3), false).snow)
+        assertTrue(Seasons.look(java.time.LocalDate.of(2026, 6, 3), true).snow)
+        assertTrue(Seasons.look(java.time.LocalDate.of(2026, 10, 31), false).eyeColor != null)
+    }
+
+    @Test fun sketchesRoundTripAndDreamsHaveSomething() {
+        val art = listOf(floatArrayOf(1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f), floatArrayOf(10f, 10f, 20f, 20f, 30f, 30f, 40f, 40f))
+        val back = Sketches.load(Sketches.save(listOf("a fox" to art)))
+        assertEquals("a fox", back[0].first); assertEquals(2, back[0].second.size)
+        assertEquals("a fox", Sketches.subject("I drew you a fox!"))
+        assertTrue(Doodles.BUILT_IN.size >= 3)
+    }
+}

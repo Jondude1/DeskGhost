@@ -59,6 +59,21 @@ class MainActivity : Activity(), SensorEventListener {
     private var lightsOut = false
     private var groggyUntil = 0L
     private var reminders = mutableListOf<Reminder>()
+    /** Things it does on its own. */
+    private val planner = MomentPlanner()
+    private var momentBusy = false
+    private var hushUntil = 0L
+    private var checkIn: String? = null
+    private var weatherBefore: String? = null
+    /** Today at the desk, for the diary and the handoff note. */
+    private var day = DayLog()
+    private var lastJoke = ""
+    private var lastJokeAt = 0L
+    /** Last time Jon did anything with it; long gaps make it bored. */
+    private var lastInteraction = System.currentTimeMillis()
+    private var nextFidget = 0L
+    private var boredNudged = false
+    private var nextDream = 0L
     private var lastNag = 0L
     private var recognizer: SpeechRecognizer? = null
 
@@ -80,6 +95,7 @@ class MainActivity : Activity(), SensorEventListener {
         immersive()
         voice = Voice(this)
         reminders = Reminders.load(Prefs.reminders)
+        day = DayLog.parse(Prefs.dayLog)
         val missing = wanted().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
         main.post(dayLoop)
@@ -184,7 +200,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun showInfo() {
         val mirror = listOf("top-bottom", "left-right", "both", "off")[Prefs.mirror]
-        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nHub: ${Hub.status}\nLight: ${if (lux < 0) "no sensor" else "${lux.toInt()} lux (room ~${light.dayLevel.toInt()})"}${if (lightsOut) " — lights out" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in · ${voice?.lastEngine}" else "silent (no headphones)"}"))
+        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nHub: ${Hub.status}\nOn its own: ${planner.countToday} today, next in ~${((planner.nextAt - now()) / 60_000).coerceAtLeast(0)} min${if (now() < hushUntil) " (hushed)" else ""}\nLight: ${if (lux < 0) "no sensor" else "${lux.toInt()} lux (room ~${light.dayLevel.toInt()})"}${if (lightsOut) " — lights out" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in · ${voice?.lastEngine}" else "silent (no headphones)"}"))
         checkUpdate(force = true, announce = true)
     }
 
@@ -238,6 +254,7 @@ class MainActivity : Activity(), SensorEventListener {
     private fun onTap() {
         if (engine.busy != null) return
         val n = now()
+        lastInteraction = n
         if (sleepingNow()) {
             napUntil = 0; awakeUntil = n + 10 * 60_000
             tickDay()
@@ -364,8 +381,11 @@ class MainActivity : Activity(), SensorEventListener {
         val t = LocalDateTime.now()
         val n = now()
         if (DayArc.earlyWakeWindow(t)) earlyWokeOn = t.toLocalDate()
+        planner.holdOff(n, 10, 20)
         val c = clockNow()
         work.execute { Hub.atDesk(); Hub.report("Desk", "Jon got to his desk at $c.", key = "desk-presence") }
+        lastInteraction = n
+        if (effectivePhase(t) == DayPhase.AWAKE && (awayFor >= 30 * 60_000 || Prefs.lastArrivalDate != t.toLocalDate().toString())) welcomeQuestion(awayFor)
         if (awayFor >= 5 * 60_000 && effectivePhase(t) != DayPhase.ASLEEP && engine.busy == null) {
             engine.glance(0f, 0f, n, 1200)
             engine.cheer(n)
@@ -388,7 +408,14 @@ class MainActivity : Activity(), SensorEventListener {
         if (DayArc.earlyWakeWindow(t) && earlyWokeOn != t.toLocalDate() && (e == SoundEvent.VOICE || e == SoundEvent.LAUGH)) {
             earlyWokeOn = t.toLocalDate()
         }
-        engine.hear(e, now())
+        val n = now()
+        if (e == SoundEvent.LAUGH && n - lastJokeAt < 25_000 && lastJoke.isNotBlank()) {
+            // It got a laugh. It'll remember that one.
+            logDay { it.copy(laughs = it.laughs + 1, laughedAt = lastJoke) }
+            lastJoke = ""; lastInteraction = n
+            main.postDelayed({ engine.cheer(now()) }, 300)
+        }
+        engine.hear(e, n)
     }
 
     // ───────── The day ─────────
@@ -443,8 +470,7 @@ class MainActivity : Activity(), SensorEventListener {
                 }
                 p == DayPhase.WINDING_DOWN -> {
                     engine.perform(Trick.YAWN, n)
-                    val bye = if (t.dayOfWeek == DayOfWeek.FRIDAY) "Have a good weekend, Jon." else "See you tomorrow, Jon."
-                    showCard("Winding down", bye, 60)
+                    diary(t)
                 }
             }
         }
@@ -469,7 +495,221 @@ class MainActivity : Activity(), SensorEventListener {
         // Bluetooth may have been off when we started; try the beacon again now and then.
         if (scanner == null && t.second == 15) startBeacon()
         tickReminders(n)
+        tickMoments(n, t)
+        tickLife(n, t, p)
     }
+
+    private fun logDay(f: (DayLog) -> DayLog) {
+        val today = LocalDate.now().toString()
+        day = f(if (day.date == today) day else DayLog(date = today))
+        Prefs.dayLog = day.json()
+    }
+
+    private var lookApplied = ""
+
+    private fun tickLife(n: Long, t: LocalDateTime, p: DayPhase) {
+        // Time at the desk, for the diary.
+        if (presence.state == PresenceTracker.State.HERE) {
+            val sit = n - presence.since
+            if (day.date != t.toLocalDate().toString() || t.second == 0)
+                logDay { it.copy(hereMs = it.hereMs + if (t.second == 0) 60_000 else 0, longestSitMs = maxOf(it.longestSitMs, sit)) }
+        }
+
+        // Dressed for the day: holiday colours, a Santa hat, snow in December or when it's snowing out.
+        val key = "${t.toLocalDate()}|${Weather.latest?.words}"
+        if (key != lookApplied) {
+            lookApplied = key
+            val look = Seasons.look(t.toLocalDate(), Weather.latest?.words?.contains("snow", true) == true)
+            face.eyeColor = look.eyeColor ?: android.graphics.Color.rgb(120, 230, 255)
+            face.hat = look.hat; face.snow = look.snow
+        }
+
+        // Bored: Jon's here but hasn't paid it any attention for over an hour. It fidgets.
+        val boredFor = n - lastInteraction
+        if (presence.state == PresenceTracker.State.HERE && boredFor > 75 * 60_000 && canPipeUp(n) && n >= nextFidget) {
+            nextFidget = n + (12 + (Math.random() * 14).toInt()) * 60_000L
+            when ((0..4).random()) {
+                0 -> { face.balanceUntil = n + 7000; engine.glance(0f, -0.6f, n, 7000) }      // balancing the weather on its head
+                1 -> { engine.glance(0f, 0.7f, n, 3500) }                                      // a long sigh at the floor
+                2 -> engine.perform(Trick.CROSS, n)                                            // making faces to pass the time
+                3 -> engine.perform(Trick.LOOK_AROUND, n)
+                else -> engine.perform(Trick.BOUNCE, n)                                        // tap tap, anyone there?
+            }
+            if (boredFor > 150 * 60_000 && !boredNudged) {
+                boredNudged = true
+                main.postDelayed({ if (canPipeUp(now())) present(Card("I'm bored", "Say “Atlas, surprise me” and I'll draw you something.")) }, 2500)
+            }
+        }
+        if (boredFor < 60_000) boredNudged = false
+
+        // Asleep (nights, weekends, lights out): now and then a little dream drifts by.
+        if (p == DayPhase.ASLEEP && n >= napUntil) {
+            if (nextDream == 0L) nextDream = n + (5 + (Math.random() * 10).toInt()) * 60_000L
+            if (n >= nextDream) {
+                nextDream = n + (12 + (Math.random() * 20).toInt()) * 60_000L
+                val pick = (Sketches.load(Prefs.sketches) + Doodles.BUILT_IN).random()
+                face.dream(pick.second)
+                Prefs.lastDream = pick.first
+            }
+        } else nextDream = 0L
+    }
+
+    /** At wind-down: the day's diary on a card (and in his ears), and a note for the rest of Atlas. */
+    private fun diary(t: LocalDateTime) {
+        val d = if (day.date == t.toLocalDate().toString()) day else DayLog(date = t.toLocalDate().toString())
+        val text = Diary.text(d, t.dayOfWeek)
+        showCard("Today", text, 60)
+        voice?.say(text)
+        val note = Diary.handoff(d)
+        if (note.isNotBlank()) work.execute { Hub.report("From the desk", note, key = "desk-day") }
+    }
+
+    /** Back at the desk: it asks about where you've been, sometimes using what the rest of Atlas saw. */
+    private fun welcomeQuestion(awayFor: Long) {
+        val t = LocalDateTime.now()
+        val firstToday = Prefs.lastArrivalDate != t.toLocalDate().toString()
+        Prefs.lastArrivalDate = t.toLocalDate().toString()
+        work.execute {
+            val seen = if (awayFor >= 30 * 60_000) Hub.where() else null
+            val outWith = seen?.takeIf { now() - it.second < awayFor + 5 * 60_000 }?.first
+            val q = when {
+                firstToday && t.hour < 11 -> "Morning! How was the drive in?"
+                awayFor < 30 * 60_000 -> null
+                t.hour in 11..13 -> "Welcome back! Good lunch?"
+                outWith == "glasses" || outWith == "earbuds" -> "Welcome back. How was it out there?"
+                else -> if (Math.random() < 0.5) "Welcome back. Where'd you get off to?" else null
+            } ?: return@execute
+            main.postDelayed({ if (canPipeUp(now())) { momentBusy = true; askCheckIn(q) } }, 6000)
+        }
+    }
+
+    // ───────── On its own ─────────
+
+    private fun momentLog(): MutableList<String> = try {
+        val a = org.json.JSONArray(Prefs.momentLog); MutableList(a.length()) { a.getString(it) }
+    } catch (_: Exception) { mutableListOf() }
+
+    private fun logMoment(text: String) {
+        val l = momentLog(); l += text.take(120); while (l.size > 25) l.removeAt(0)
+        Prefs.momentLog = org.json.JSONArray(l).toString()
+    }
+
+    /** Fine to pipe up right now? Awake, Jon around, nothing else going on, not told to hush. */
+    private fun canPipeUp(n: Long) =
+        engine.phase == DayPhase.AWAKE && !engine.dozing && !lightsOut && n >= hushUntil &&
+            engine.busy == null && panel.visibility != View.VISIBLE && !inFollowUp && !momentBusy &&
+            presence.state != PresenceTracker.State.AWAY &&
+            !(presence.state == PresenceTracker.State.UNKNOWN && sound.roomEmpty) &&
+            reminders.none { it.fired }
+
+    private fun tickMoments(n: Long, t: LocalDateTime) {
+        if (!planner.due(n, t.toLocalDate().toString())) return
+        if (!canPipeUp(n)) return
+        runMoment(planner.pick(canAsk = presence.state == PresenceTracker.State.HERE), asked = false)
+    }
+
+    /** Do something on its own (or because Jon said "surprise me" / "draw me something": [asked]). */
+    private fun runMoment(kind: MomentKind, asked: Boolean) {
+        momentBusy = true
+        val n = now()
+        when (kind) {
+            MomentKind.CHECKIN -> { askCheckIn(); return }
+            MomentKind.REMARK -> work.execute {
+                val w = Weather.refresh()?.words
+                val lt = LocalDateTime.now()
+                val here = if (presence.state == PresenceTracker.State.HERE) (now() - presence.since) / 60_000 else 0
+                val m = Moments.remark(here, lt.dayOfWeek, lt.hour, engine.energy, w, weatherBefore)
+                weatherBefore = w
+                main.post { showMoment(m, asked) }
+            }
+            else -> {
+                val where = whereNow()
+                val avoid = momentLog()
+                val cur = Curiosity.parse(Prefs.curiosity)
+                val today = LocalDate.now()
+                val curious = kind == MomentKind.RESEARCH && !asked && (cur.week != Curiosity.weekOf(today) || Math.random() < 0.6)
+                work.execute {
+                    val m = if (!curious) Brain.moment(kind, avoid, where) else {
+                        val newWeek = cur.week != Curiosity.weekOf(today)
+                        val dayN = cur.dayFor(today)
+                        Brain.curiosity(if (newWeek) "" else cur.topic, dayN, if (newWeek) emptyList() else cur.shared, where)?.let { (topic, mm) ->
+                            Prefs.curiosity = Curiosity(Curiosity.weekOf(today), topic, dayN, today.toString(),
+                                (if (newWeek) emptyList() else cur.shared) + mm.body.take(80)).json()
+                            mm
+                        } ?: Brain.moment(kind, avoid, where)
+                    }
+                    val img = m?.imageUrl?.let { Net.bitmap(it) }
+                    main.post {
+                        if (m == null) {
+                            // Hermes is busy or unreachable: something of its own instead, or own up if asked.
+                            if (asked) { momentBusy = false; done("", "My mind's blank right now. Ask me again in a bit.", 4) }
+                            else runMoment(MomentKind.REMARK, false)
+                        } else showMoment(m, asked, img)
+                    }
+                }
+            }
+        }
+        if (!asked) engine.glance(if (Math.random() < 0.5) 0.5f else -0.5f, -0.4f, n, 2500) // a thoughtful look while it comes up with something
+    }
+
+    private fun showMoment(m: Moment?, asked: Boolean, img: android.graphics.Bitmap? = null) {
+        val n = now()
+        if (m == null || (!asked && !canPipeUpIgnoringSelf(n))) { momentBusy = false; planner.holdOff(n, 3, 8); return }
+        planner.did(m.kind, n)
+        logMoment(if (m.kind == MomentKind.JOKE) m.body else m.title)
+        when (m.kind) {
+            MomentKind.JOKE -> { lastJoke = m.body; lastJokeAt = n + 3000; logDay { it.copy(jokes = it.jokes + 1) } }
+            MomentKind.DRAWING -> m.art?.let { art ->
+                val subject = Sketches.subject(m.title)
+                logDay { it.copy(drawings = it.drawings + subject) }
+                Prefs.sketches = Sketches.save(Sketches.load(Prefs.sketches).apply { add(subject to art) })
+            }
+            else -> {}
+        }
+        Hub.logAsync("Atlas", "(on its own) " + listOf(m.title, m.body).filter { it.isNotBlank() }.joinToString(": "))
+        val card = Card(m.title, m.body, img, "", m.art)
+        val go = {
+            present(card)
+            if (asked) doneTalking()
+            val say = when (m.kind) { MomentKind.DRAWING -> m.title; else -> listOf(m.title, m.body).filter { it.isNotBlank() }.joinToString(". ") }
+            voice?.say(say)
+            if (m.trick != Trick.NONE) main.postDelayed({ if (engine.busy == null) engine.perform(m.trick, now()) }, if (m.kind == MomentKind.JOKE) 3500 else 1500)
+            momentBusy = false
+        }
+        if (asked) go() else {
+            // It perks up and looks at you first, as if it just thought of something.
+            engine.notice(n); engine.glance(0f, 0f, n, 1500)
+            main.postDelayed({ go() }, 700)
+        }
+    }
+
+    private fun canPipeUpIgnoringSelf(n: Long): Boolean { momentBusy = false; return canPipeUp(n).also { momentBusy = true } }
+
+    /** It asks you something and listens for the answer, no wake word needed. */
+    private fun askCheckIn(custom: String? = null) {
+        val recent = momentLog()
+        val q = custom ?: Moments.CHECKINS.filter { it !in recent }.ifEmpty { Moments.CHECKINS }.random()
+        val n = now()
+        planner.did(MomentKind.CHECKIN, n); logMoment(q)
+        Hub.logAsync("Atlas", "(on its own) $q")
+        engine.notice(n); engine.glance(0f, 0f, n, 3000)
+        main.postDelayed({
+            ears?.pause()
+            engine.busy = Mood.LISTENING
+            present(Card("", q))
+            checkIn = q
+            momentBusy = false
+            val startListening = {
+                if (checkIn == q) {
+                    talkCard = true; inFollowUp = true
+                    panel.footer("I'm listening…")
+                    listen(followUp = true)
+                }
+            }
+            if (voice?.say(q) { main.postDelayed(startListening, 300) } != true) main.postDelayed(startListening, 1200)
+        }, 700)
+    }
+
 
     private fun morningCard() {
         val t = LocalDateTime.now()
@@ -478,7 +718,10 @@ class MainActivity : Activity(), SensorEventListener {
             val w = Weather.refresh(force = true)
             val line = if (w == null) "" else "\n${w.glyph}  ${w.tempF}° and ${w.words}. High ${w.highF}°, low ${w.lowF}°."
             val day = t.dayOfWeek.name.lowercase().replaceFirstChar { it.uppercase() }
-            main.post { showCard("Good morning, Jon", "Happy $day.$line", 120) }
+            // It tells you what it dreamed about, if anything.
+            val dream = Prefs.lastDream.takeIf { it.isNotBlank() }?.let { "\nI dreamed about $it last night." } ?: ""
+            Prefs.lastDream = ""
+            main.post { showCard("Good morning, Jon", "Happy $day.$line$dream", 120) }
         }
     }
 
@@ -486,6 +729,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun onWake() {
         val n = now()
+        lastInteraction = n
         voice?.stop()
         engine.notice(n)
         engine.busy = Mood.LISTENING
@@ -509,6 +753,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun endFollowUp() {
+        checkIn = null
         if (!inFollowUp) return
         inFollowUp = false
         panel.footer("")
@@ -556,8 +801,13 @@ class MainActivity : Activity(), SensorEventListener {
         engine.busy = Mood.THINKING
         if (talkCard) panel.update(Card("Thinking…", "“$text”"))
         lastAsked = text
+        val q = checkIn; checkIn = null
+        lastInteraction = now()
+        if (q != null) logDay { it.copy(answer = "it asked \"$q\" and he said \"$text\"") }
+        planner.holdOff(now(), 6, 12) // just talked; no need to pipe up again right away
         work.execute {
-            val reply = Brain.local(text) ?: Brain.ask(text, whereNow())
+            val reply = Brain.local(text) ?: Brain.ask(text, if (q == null) whereNow()
+                else whereNow() + " A moment ago, on your own, you asked him: \"$q\". What he just said is his answer: respond warmly and briefly, like a friend would.")
             // Into the shared log on Obelisk, so the rest of Atlas knows what was said at the desk.
             Hub.log("Jon", text)
             when (reply) {
@@ -622,6 +872,13 @@ class MainActivity : Activity(), SensorEventListener {
                 reminders = reminders.map { if (it.fired) it.copy(at = n + 10 * 60_000, fired = false) else it }.toMutableList(); saveReminders()
                 done("", if (open.isEmpty()) "Nothing to snooze." else "Okay, ten more minutes.", 4)
             }
+            is Reply.DoMoment -> {
+                val k = reply.kind ?: listOf(MomentKind.RESEARCH, MomentKind.JOKE, MomentKind.DRAWING).random()
+                if (talkCard) panel.update(Card(if (k == MomentKind.DRAWING) "Drawing…" else "Hmm…", "Let me think of something."))
+                runMoment(k, asked = true)
+            }
+            Reply.Hush -> { hushUntil = n + 2 * 60 * 60_000; done("", "Okay. I'll keep to myself for a couple of hours.", 4) }
+            Reply.Unhush -> { hushUntil = 0; engine.cheer(n); done("", "Yay. I've got things to tell you.", 4) }
             Reply.ListReminders -> {
                 val list = reminders.sortedBy { it.at }
                 done("Reminders", if (list.isEmpty()) "Nothing on the list." else list.joinToString("\n") { (if (it.fired) "Now" else Reminders.clock(it.at)) + " · " + it.what }, 8)

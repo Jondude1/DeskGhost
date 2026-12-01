@@ -23,6 +23,8 @@ class PresenceTracker {
     var rssi: Float? = null; private set
     var lastSeen = 0L; private set
     var leftAt = 0L; private set
+    /** When he sat down, if he's here. */
+    var since = 0L; private set
     private var strongRun = 0
 
     /** A beacon sighting. Returns ARRIVED when Jon has just sat down. */
@@ -32,7 +34,7 @@ class PresenceTracker {
         lastSeen = now
         strongRun = if (s >= ARRIVE_DBM) strongRun + 1 else 0
         if (state != State.HERE && strongRun >= 2) {
-            state = State.HERE
+            state = State.HERE; since = now
             return Change.ARRIVED
         }
         if (state == State.UNKNOWN && s < ARRIVE_DBM) state = State.AWAY

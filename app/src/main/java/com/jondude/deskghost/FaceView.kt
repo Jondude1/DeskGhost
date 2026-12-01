@@ -23,6 +23,19 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
     /** Set when the whole screen is mirrored left-right, so "left" still means the viewer's left. */
     var mirroredX = false
     private var present = 0f
+    /** Seasonal touches: a Santa hat, snow drifting down the box. */
+    var hat = false
+    var snow = false
+    /** Bored: it balances the weather glyph on its head until then. */
+    var balanceUntil = 0L
+    private var dreamArt: List<FloatArray>? = null
+    private var dreamStart = 0L
+    private val flakes = List(28) { floatArrayOf(Math.random().toFloat(), Math.random().toFloat(), 0.3f + Math.random().toFloat() * 0.7f) }
+    private val dreamPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    /** A dream: a little doodle in a thought bubble that drifts up and fades (about 9 s). */
+    fun dream(art: List<FloatArray>) { dreamArt = art; dreamStart = System.currentTimeMillis() }
 
     private val eye = Paint(Paint.ANTI_ALIAS_FLAG)
     private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -55,6 +68,8 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
         eye.color = Color.argb(a, Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor))
         glow.color = Color.argb((a * 0.18f).toInt(), Color.red(eyeColor), Color.green(eyeColor), Color.blue(eyeColor))
 
+        if (snow) drawSnow(c, W, H)
+
         c.save()
         c.rotate(f.tilt, homeX, H / 2)
         if (f.spiral != 0f) {
@@ -64,7 +79,19 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
             drawEye(c, f.left, cx, cy, unit, f, left = true)
             drawEye(c, f.right, cx, cy, unit, f, left = false)
         }
+        if (hat) drawHat(c, cx + f.left.dx * unit, cy - f.left.h * unit * f.left.open / 2, f.left.w * unit)
         c.restore()
+        if (dreamArt != null) drawDream(c, cx, cy, unit)
+        val now = System.currentTimeMillis()
+        if (now < balanceUntil && corner.isNotBlank()) {
+            // Bored: the weather glyph wobbles on top of its head.
+            val t = (balanceUntil - now) / 1000f
+            text.color = Color.argb(220, 200, 220, 230); text.textSize = unit * 0.09f
+            c.save()
+            c.rotate(18f * kotlin.math.sin(t * 3.1f), cx, cy - unit * 0.3f)
+            c.drawText(corner.substringBefore(' '), cx + unit * 0.02f * kotlin.math.sin(t * 2.3f), cy - unit * 0.27f, text)
+            c.restore()
+        }
 
         if (f.sweat) {
             text.color = Color.argb(a, 140, 200, 255); text.textSize = unit * 0.08f
@@ -76,7 +103,7 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
             text.textSize = unit * (0.05f + 0.03f * t)
             c.drawText("z", cx + unit * (0.34f + 0.06f * t), cy - unit * (0.12f + 0.14f * t), text)
         }
-        if (corner.isNotBlank() && p < 0.5f) {
+        if (corner.isNotBlank() && p < 0.5f && System.currentTimeMillis() >= balanceUntil) {
             small.textSize = H * 0.06f
             small.textAlign = if (mirroredX) Paint.Align.LEFT else Paint.Align.RIGHT
             c.drawText(corner, if (mirroredX) H * 0.05f else W - H * 0.05f, H * 0.1f, small)
@@ -115,6 +142,52 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
             val up = fullH * 0.55f * f.happyLid
             c.drawRoundRect(RectF(r.left - w * 0.1f, r.bottom - up, r.right + w * 0.1f, r.bottom + fullH), rad * 1.6f, rad * 1.6f, lid)
         }
+    }
+
+    private fun drawSnow(c: Canvas, W: Float, H: Float) {
+        val t = System.currentTimeMillis() / 1000f
+        for (fl in flakes) {
+            val y = ((fl[1] + t * 0.03f * fl[2]) % 1f) * H
+            val x = (fl[0] * W + kotlin.math.sin(t * 0.8f + fl[0] * 20) * W * 0.01f)
+            fill.color = Color.argb((60 + 90 * fl[2]).toInt(), 220, 235, 255)
+            c.drawCircle(x, y, H * 0.004f * (1 + fl[2]), fill)
+        }
+    }
+
+    private fun drawHat(c: Canvas, x: Float, top: Float, w: Float) {
+        val h = w * 0.9f
+        path.reset()
+        path.moveTo(x - w * 0.55f, top - w * 0.05f)
+        path.quadTo(x - w * 0.1f, top - h * 1.1f, x + w * 0.65f, top - h * 0.75f)
+        path.lineTo(x + w * 0.5f, top - w * 0.05f)
+        path.close()
+        fill.color = Color.rgb(220, 40, 50); c.drawPath(path, fill)
+        fill.color = Color.rgb(245, 245, 245)
+        c.drawRoundRect(RectF(x - w * 0.62f, top - w * 0.2f, x + w * 0.58f, top + w * 0.02f), w * 0.1f, w * 0.1f, fill)
+        c.drawCircle(x + w * 0.68f, top - h * 0.75f, w * 0.12f, fill)
+    }
+
+    private fun drawDream(c: Canvas, cx: Float, cy: Float, unit: Float) {
+        val art = dreamArt ?: return
+        val t = (System.currentTimeMillis() - dreamStart) / 9000f
+        if (t >= 1f) { dreamArt = null; return }
+        val alpha = when { t < 0.15f -> t / 0.15f; t > 0.75f -> (1 - t) / 0.25f; else -> 1f }
+        val a = (200 * alpha).toInt()
+        val bx = cx + unit * 0.42f; val by = cy - unit * (0.42f + 0.06f * t)
+        fill.color = Color.argb((a * 0.5f).toInt(), 150, 190, 220)
+        c.drawCircle(cx + unit * 0.26f, cy - unit * 0.2f, unit * 0.012f, fill)
+        c.drawCircle(cx + unit * 0.31f, cy - unit * 0.27f, unit * 0.02f, fill)
+        dreamPaint.color = Color.argb((a * 0.6f).toInt(), 150, 190, 220); dreamPaint.strokeWidth = unit * 0.006f
+        val size = unit * 0.24f
+        c.drawOval(RectF(bx - size * 0.75f, by - size * 0.62f, bx + size * 0.75f, by + size * 0.62f), dreamPaint)
+        dreamPaint.color = Color.argb(a, 170, 220, 255); dreamPaint.strokeWidth = unit * 0.008f
+        val ox = bx - size / 2; val oy = by - size / 2; val k = size / 100f
+        path.reset()
+        for (st in art) {
+            path.moveTo(ox + st[0] * k, oy + st[1] * k)
+            for (i in 1 until st.size / 2) path.lineTo(ox + st[2 * i] * k, oy + st[2 * i + 1] * k)
+        }
+        c.drawPath(path, dreamPaint)
     }
 
     private fun drawSpiral(c: Canvas, x: Float, y: Float, rad: Float, rot: Float) {

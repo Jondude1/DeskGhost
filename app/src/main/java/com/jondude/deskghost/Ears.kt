@@ -40,6 +40,8 @@ class Ears(private val ctx: Context, private val onLevel: (Double) -> Unit, priv
 
     fun stop() { running = false; thread?.interrupt(); thread = null; status = "off" }
     fun resume() { paused = false }
+    /** Let go of the mic (for a question it asks on its own); resume() takes it back. */
+    fun pause() { paused = true }
 
     private fun spotter(): KeywordSpotter? = spotter ?: try {
         KeywordSpotter(
