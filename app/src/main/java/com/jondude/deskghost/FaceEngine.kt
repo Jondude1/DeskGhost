@@ -175,7 +175,8 @@ class FaceEngine(private val rnd: Random = Random.Default) {
         var w = 0.30f; var h = 0.30f * (1f + breath * 0.03f); val radius = 0.07f
         var tilt = 0f
         var lookX = gx; var lookY = gy
-        var tired = ((1f - energy) * 0.6f).coerceIn(0f, 0.45f)
+        // Neutral at rest; the lids only get heavy in the real low points (late afternoon, winding down).
+        var tired = ((0.62f - energy) * 1.4f).coerceIn(0f, 0.3f)
         var angry = 0f; var happy = 0f
         var openL = 1f; var openR = 1f
         var curiousSide = 0f

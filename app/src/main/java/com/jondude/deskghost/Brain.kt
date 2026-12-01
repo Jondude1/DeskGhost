@@ -15,6 +15,10 @@ sealed class Reply {
     object Update : Reply()
     object Flip : Reply()
     object Cancel : Reply()
+    data class Remind(val r: Reminder) : Reply()
+    object Done : Reply()
+    object Snooze : Reply()
+    object ListReminders : Reply()
 }
 
 /**
@@ -35,6 +39,10 @@ object Brain {
         fun has(vararg w: String) = w.any { Regex("\\b" + Regex.escape(it) + "\\b").containsMatchIn(t) }
         return when {
             t.isBlank() -> null
+            t in setOf("done", "got it", "i did it", "did it", "i'm done", "finished", "it's done", "all done", "i did") -> Reply.Done
+            t in setOf("snooze", "later", "remind me later", "not now", "in a bit", "snooze it") -> Reply.Snooze
+            has("my reminders", "any reminders", "what reminders") -> Reply.ListReminders
+            Reminders.parse(text, now) != null -> Reply.Remind(Reminders.parse(text, now)!!)
             t in setOf("cancel", "never mind", "nevermind", "dismiss", "stop", "nothing", "forget it") -> Reply.Cancel
             has("wink") -> Reply.DoTrick(Trick.WINK)
             has("dizzy", "spiral", "spin") -> Reply.DoTrick(Trick.SPIRAL)

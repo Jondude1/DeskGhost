@@ -8,6 +8,9 @@ import android.content.SharedPreferences
 const val ATHENA = "100.67.98.121"
 /** Hermes, through the passthrough on Athena that adds the key server-side (the same route ClearDash uses). */
 const val HERMES = "http://100.67.98.121:8643/hermes/v1"
+/** Kokoro voice on Obelisk (OpenAI-speech-shaped), the same one ATLAS uses. */
+const val KOKORO = "http://100.65.202.81:8880/v1"
+const val KOKORO_VOICE = "am_eric"
 
 /** Where DeskGhost sits (Edinboro, PA), for the weather. */
 const val HOME_LAT = 41.874
@@ -27,6 +30,11 @@ object Prefs {
     var mirror: Int
         get() = sp.getInt("mirror", 0)
         set(v) { sp.edit().putInt("mirror", v).apply() }
+
+    /** Reminders as JSON (see Reminders). */
+    var reminders: String
+        get() = sp.getString("reminders", "[]") ?: "[]"
+        set(v) { sp.edit().putString("reminders", v).apply() }
 
     var lastMorningCard: String
         get() = sp.getString("last_morning", "") ?: ""

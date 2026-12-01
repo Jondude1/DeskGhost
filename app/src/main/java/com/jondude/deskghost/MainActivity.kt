@@ -7,6 +7,10 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,7 +31,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.concurrent.Executors
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), SensorEventListener {
     private val main = Handler(Looper.getMainLooper())
     private val work = Executors.newSingleThreadExecutor()
     private val engine = FaceEngine()
@@ -48,6 +52,14 @@ class MainActivity : Activity() {
     private var scanner: BeaconScanner? = null
     /** Speaks answers, only ever into headphones. */
     private var voice: Voice? = null
+    /** Knocks on the box, and the office lights. */
+    private val motion = MotionSense()
+    private val light = LightSense()
+    private var lux = -1f
+    private var lightsOut = false
+    private var groggyUntil = 0L
+    private var reminders = mutableListOf<Reminder>()
+    private var lastNag = 0L
     private var recognizer: SpeechRecognizer? = null
 
     private var lastPhase: DayPhase? = null
@@ -67,6 +79,7 @@ class MainActivity : Activity() {
         buildUi()
         immersive()
         voice = Voice(this)
+        reminders = Reminders.load(Prefs.reminders)
         val missing = wanted().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
         main.post(dayLoop)
@@ -171,7 +184,7 @@ class MainActivity : Activity() {
 
     private fun showInfo() {
         val mirror = listOf("top-bottom", "left-right", "both", "off")[Prefs.mirror]
-        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in" else "silent (no headphones)"}"))
+        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nLight: ${if (lux < 0) "no sensor" else "${lux.toInt()} lux (room ~${light.dayLevel.toInt()})"}${if (lightsOut) " — lights out" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in · ${voice?.lastEngine}" else "silent (no headphones)"}"))
         checkUpdate(force = true, announce = true)
     }
 
@@ -195,7 +208,92 @@ class MainActivity : Activity() {
         immersive()
         startEars()
         startBeacon()
+        val sm = getSystemService(SensorManager::class.java)
+        sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
+        sm.getDefaultSensor(Sensor.TYPE_LIGHT)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
         checkUpdate(force = false, announce = false)
+    }
+
+    // ───────── Bumps and lights ─────────
+
+    override fun onSensorChanged(e: SensorEvent) {
+        when (e.sensor.type) {
+            Sensor.TYPE_ACCELEROMETER -> {
+                val (x, y, z) = Triple(e.values[0], e.values[1], e.values[2])
+                when (motion.feed(kotlin.math.sqrt(x * x + y * y + z * z), now())) {
+                    MotionSense.Bump.TAP -> onTap()
+                    MotionSense.Bump.SHAKE -> onShake()
+                    MotionSense.Bump.NONE -> {}
+                }
+            }
+            Sensor.TYPE_LIGHT -> lux = e.values[0]
+        }
+    }
+
+    override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+
+    private fun sleepingNow() = engine.phase == DayPhase.ASLEEP || engine.dozing
+
+    /** A knock on the box: asleep, it jolts awake for a while; awake, it just jumps. */
+    private fun onTap() {
+        if (engine.busy != null) return
+        val n = now()
+        if (sleepingNow()) {
+            napUntil = 0; awakeUntil = n + 10 * 60_000
+            tickDay()
+            main.postDelayed({ engine.hear(SoundEvent.STARTLE, now()) }, 150)
+        } else engine.hear(SoundEvent.STARTLE, n)
+    }
+
+    /** Jostled: dizzy. */
+    private fun onShake() {
+        if (engine.busy != null || sleepingNow()) return
+        engine.perform(Trick.SPIRAL, now())
+    }
+
+    private fun onLights(c: LightSense.Change) {
+        val n = now()
+        when (c) {
+            LightSense.Change.DARK -> lightsOut = true
+            LightSense.Change.LIGHT -> {
+                lightsOut = false
+                // Lights back on: groggy for a minute, a yawn, then the usual stretch.
+                groggyUntil = n + 60_000
+                main.postDelayed({ if (!sleepingNow()) engine.perform(Trick.YAWN, now()) }, 4000)
+            }
+            LightSense.Change.NONE -> {}
+        }
+    }
+
+    // ───────── Reminders ─────────
+
+    private fun saveReminders() { Prefs.reminders = Reminders.save(reminders) }
+
+    private fun tickReminders(n: Long) {
+        val due = reminders.filter { !it.fired && it.at <= n }
+        if (due.isNotEmpty()) {
+            reminders = reminders.map { if (it in due) it.copy(fired = true, firedAt = n) else it }.toMutableList()
+            saveReminders()
+            awakeUntil = maxOf(awakeUntil, n + 10 * 60_000)
+            lastNag = n
+            val text = due.joinToString("\n") { it.what }
+            engine.notice(n)
+            present(Card("Reminder", text, null, "Say “Atlas, done” when it's handled"))
+            if (engine.busy == null) voice?.say("Reminder. $text")
+            return
+        }
+        // Still open: keep giving looks, and bring the card back every few minutes. Give up after an hour.
+        val open = reminders.filter { it.fired }
+        if (open.isEmpty()) return
+        val stale = open.filter { n - it.firedAt > 60 * 60_000 }
+        if (stale.isNotEmpty()) { reminders.removeAll(stale); saveReminders(); return }
+        if (engine.busy != null || panel.visibility == View.VISIBLE) return
+        if (n - lastNag >= 5 * 60_000) {
+            lastNag = n
+            present(Card("Still on your list", open.joinToString("\n") { it.what }, null, "Say “Atlas, done” when it's handled"))
+        } else if ((n - lastNag) % 45_000 < 1000 && n - lastNag > 1000 && !sleepingNow()) {
+            engine.glance(0f, 0f, n, 1500); engine.notice(n)
+        }
     }
 
     override fun onDestroy() {
@@ -210,6 +308,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         ears?.stop(); ears = null
         scanner?.stop(); scanner = null
+        getSystemService(SensorManager::class.java).unregisterListener(this)
         voice?.stop()
         recognizer?.destroy(); recognizer = null
         engine.busy = null
@@ -281,6 +380,7 @@ class MainActivity : Activity() {
         val n = now()
         if (n < napUntil) return DayPhase.ASLEEP
         if (n < awakeUntil) return DayPhase.AWAKE
+        if (lightsOut) return DayPhase.ASLEEP
         val p = DayArc.phase(t)
         if (p == DayPhase.ASLEEP && earlyWokeOn == t.toLocalDate() && DayArc.earlyWakeWindow(t)) return DayPhase.AWAKE
         return p
@@ -291,7 +391,9 @@ class MainActivity : Activity() {
         val n = now()
         val p = effectivePhase(t)
         engine.phase = p
+        if (lux >= 0) light.feed(lux, n).let { if (it != LightSense.Change.NONE) onLights(it) }
         engine.energy = if (n < awakeUntil && DayArc.phase(t) == DayPhase.ASLEEP) 0.6f else DayArc.energy(t)
+        if (n < groggyUntil) engine.energy = minOf(engine.energy, 0.4f)
         engine.stirring = DayArc.stirring(t)
 
         // Doze when Jon's been away a while, or the office has gone quiet with no sign of him.
@@ -342,6 +444,7 @@ class MainActivity : Activity() {
         if (t.second == 30) checkUpdate(force = false, announce = false)
         // Bluetooth may have been off when we started; try the beacon again now and then.
         if (scanner == null && t.second == 15) startBeacon()
+        tickReminders(n)
     }
 
     private fun morningCard() {
@@ -458,6 +561,30 @@ class MainActivity : Activity() {
             is Reply.DoTrick -> { doneTalking(); closeTalk(); main.postDelayed({ engine.perform(reply.trick, now()) }, 500) }
             Reply.Cheer -> { doneTalking(); closeTalk(); main.postDelayed({ engine.cheer(now()) }, 500) }
             Reply.Cancel -> { voice?.stop(); doneTalking(); closeTalk() }
+            is Reply.Remind -> {
+                if (reply.r.at == 0L) done("Reminder", "When? Try “remind me at 2 to call Andrew” or “in 20 minutes”.", 6)
+                else {
+                    reminders.add(reply.r); saveReminders()
+                    engine.perform(Trick.NOD, n)
+                    done("Reminder set", "${reply.r.what}\n${Reminders.clock(reply.r.at)}", 6)
+                    voice?.say("Okay. ${Reminders.clock(reply.r.at)}.")
+                }
+            }
+            Reply.Done -> {
+                val had = reminders.any { it.fired }
+                reminders.removeAll { it.fired }; saveReminders()
+                doneTalking(); closeTalk()
+                if (had) main.postDelayed({ engine.cheer(now()) }, 400)
+            }
+            Reply.Snooze -> {
+                val open = reminders.filter { it.fired }
+                reminders = reminders.map { if (it.fired) it.copy(at = n + 10 * 60_000, fired = false) else it }.toMutableList(); saveReminders()
+                done("", if (open.isEmpty()) "Nothing to snooze." else "Okay, ten more minutes.", 4)
+            }
+            Reply.ListReminders -> {
+                val list = reminders.sortedBy { it.at }
+                done("Reminders", if (list.isEmpty()) "Nothing on the list." else list.joinToString("\n") { (if (it.fired) "Now" else Reminders.clock(it.at)) + " · " + it.what }, 8)
+            }
             Reply.Flip -> { doneTalking(); closeTalk(); Prefs.mirror = (Prefs.mirror + 1) % 4; applyMirror()
                 present(Card("Mirror", listOf("Flipped top to bottom", "Flipped left to right", "Flipped both ways", "Not flipped")[Prefs.mirror] + ". Say “flip the screen” again to try the next way.")) }
             Reply.Nap -> { doneTalking(); napUntil = n + 30 * 60_000; awakeUntil = 0; done("", "Napping for half an hour. Say “Atlas” if you need me.", 6) }

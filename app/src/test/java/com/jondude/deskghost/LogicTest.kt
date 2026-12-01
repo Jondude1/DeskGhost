@@ -151,4 +151,60 @@ class VoiceTextTest {
         assertEquals("It's 42 degrees and cloudy. High 45 degrees.", Voice.spoken("It's 42°F and cloudy.\nHigh 45°."))
         assertEquals("An F-18 Hornet.", Voice.spoken("**An F-18 Hornet.** https://x.com/a.jpg"))
     }
+
+    @Test fun longAnswersSplitIntoSentences() {
+        assertEquals(listOf("It's 3.5 miles.", "Want more?", "Okay"), Voice.sentences("It's 3.5 miles. Want more? Okay"))
+    }
+}
+
+class OfficeSensesTest {
+    private val now = LocalDateTime.of(2026, 12, 1, 12, 45)
+    private fun hm(r: Reminder?) = java.time.Instant.ofEpochMilli(r!!.at).atZone(java.time.ZoneId.systemDefault()).toLocalTime().toString()
+
+    @Test fun remindersUnderstandWorkTimes() {
+        val r = Reminders.parse("Remind me at 2 to call Andrew", now)
+        assertEquals("14:00", hm(r)); assertEquals("Call Andrew", r!!.what)
+        assertEquals("14:30", hm(Reminders.parse("remind me to send the quote at 2:30 p.m.", now)))
+        assertEquals("Send the quote", Reminders.parse("remind me to send the quote at 2:30 p.m.", now)!!.what)
+        assertEquals("13:05", hm(Reminders.parse("remind me in 20 minutes to stretch", now)))
+        assertEquals("13:45", hm(Reminders.parse("remind me in an hour about lunch", now)))
+        assertEquals(0L, Reminders.parse("remind me to call mom", now)!!.at)
+        assertNull(Reminders.parse("what time is it", now))
+        val list = listOf(Reminder(5, "x"), Reminder(9, "y", true, 7))
+        assertEquals(list, Reminders.load(Reminders.save(list)))
+    }
+
+    @Test fun reminderCommandsBeatTricks() {
+        assertTrue(Brain.local("remind me at 3 to stretch", now) is Reply.Remind)
+        assertTrue(Brain.local("done", now) is Reply.Done)
+        assertTrue(Brain.local("snooze", now) is Reply.Snooze)
+    }
+
+    @Test fun aKnockIsATapAndAJostleIsAShake() {
+        val m = MotionSense()
+        var t = 0L
+        repeat(50) { m.feed(9.81f, t); t += 20 }
+        m.feed(12f, t); t += 20
+        var got = MotionSense.Bump.NONE
+        repeat(40) { val b = m.feed(9.81f, t); if (b != MotionSense.Bump.NONE) got = b; t += 20 }
+        assertEquals(MotionSense.Bump.TAP, got)
+        t += 1000; got = MotionSense.Bump.NONE
+        repeat(40) { i -> val b = m.feed(if (i % 5 == 0) 16f else 9.81f, t); if (b != MotionSense.Bump.NONE) got = b; t += 20 }
+        assertEquals(MotionSense.Bump.SHAKE, got)
+    }
+
+    @Test fun lightsOutAndBackOn() {
+        val l = LightSense()
+        var t = 0L
+        repeat(300) { l.feed(40f, t); t += 1000 }
+        repeat(30) { assertEquals(LightSense.Change.NONE, l.feed(2f, t)); t += 1000 }
+        var c = LightSense.Change.NONE
+        repeat(30) { l.feed(2f, t).let { if (it != LightSense.Change.NONE) c = it }; t += 1000 }
+        assertEquals(LightSense.Change.DARK, c)
+        c = LightSense.Change.NONE
+        repeat(5) { l.feed(38f, t).let { if (it != LightSense.Change.NONE) c = it }; t += 1000 }
+        assertEquals(LightSense.Change.LIGHT, c)
+        val dim = LightSense() // a sensor that never sees real light stays out of it
+        repeat(200) { assertEquals(LightSense.Change.NONE, dim.feed(1f, it * 1000L)) }
+    }
 }

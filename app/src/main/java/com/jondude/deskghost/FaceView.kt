@@ -95,14 +95,15 @@ class FaceView(ctx: Context, val engine: FaceEngine) : View(ctx), Choreographer.
         c.drawRoundRect(r, rad, rad, eye)
         if (e.open < 0.2f) return
 
-        // Tired: a lid drooping from the outer top corner. Angry: from the inner top corner.
+        // Tired: a heavy, nearly level top lid. Angry: from the inner top corner.
         val outerX = if (left) r.left else r.right
         val innerX = if (left) r.right else r.left
         if (f.tiredLid > 0.01f) {
             val d = fullH * 0.5f * f.tiredLid
-            path.reset(); path.moveTo(outerX, r.top - 1); path.lineTo(innerX, r.top - 1); path.lineTo(outerX, r.top + d * 1.6f); path.close()
+            // A heavy, nearly level lid reads as sleepy; a steep outer slant reads as worried, so keep it shallow.
+            c.drawRect(r.left - 1, r.top - 1, r.right + 1, r.top + d * 0.9f, lid)
+            path.reset(); path.moveTo(outerX, r.top + d * 0.9f - 1); path.lineTo(innerX, r.top + d * 0.9f - 1); path.lineTo(outerX, r.top + d * 1.15f); path.close()
             c.drawPath(path, lid)
-            c.drawRect(r.left - 1, r.top - 1, r.right + 1, r.top + d * 0.35f, lid)
         }
         if (f.angryLid > 0.01f) {
             val d = fullH * 0.5f * f.angryLid
