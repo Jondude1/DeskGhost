@@ -118,3 +118,37 @@ class LogicTest {
         assertEquals(10L, CardPanel.secondsFor(Card("t", (1..80).joinToString(" ") { "word" })))
     }
 }
+
+class PresenceTest {
+    @Test fun arrivesOnTwoStrongSightingsAndLeavesWhenQuiet() {
+        val p = PresenceTracker()
+        assertEquals(PresenceTracker.State.UNKNOWN, p.state)
+        assertEquals(PresenceTracker.Change.NONE, p.seen(-65, 0))
+        assertEquals(PresenceTracker.Change.ARRIVED, p.seen(-66, 1000))
+        assertEquals(PresenceTracker.State.HERE, p.state)
+        assertEquals(PresenceTracker.Change.NONE, p.tick(60_000))
+        assertEquals(PresenceTracker.Change.LEFT, p.tick(1000 + PresenceTracker.GONE_MS + 1))
+        assertEquals(PresenceTracker.State.AWAY, p.state)
+        assertTrue(p.awayFor(400_000) > 300_000)
+    }
+
+    @Test fun aPassingPhoneAcrossTheRoomDoesNotCount() {
+        val p = PresenceTracker()
+        repeat(10) { assertEquals(PresenceTracker.Change.NONE, p.seen(-92, it * 1000L)) }
+        assertEquals(PresenceTracker.State.AWAY, p.state)
+    }
+
+    @Test fun oneNoisyReadingDoesNotKickHimOut() {
+        val p = PresenceTracker()
+        p.seen(-60, 0); p.seen(-60, 1000)
+        assertEquals(PresenceTracker.Change.NONE, p.seen(-99, 2000)) // smoothed, so one dip is ignored
+        assertEquals(PresenceTracker.State.HERE, p.state)
+    }
+}
+
+class VoiceTextTest {
+    @Test fun cardTextIsCleanedForSpeaking() {
+        assertEquals("It's 42 degrees and cloudy. High 45 degrees.", Voice.spoken("It's 42°F and cloudy.\nHigh 45°."))
+        assertEquals("An F-18 Hornet.", Voice.spoken("**An F-18 Hornet.** https://x.com/a.jpg"))
+    }
+}

@@ -43,6 +43,11 @@ class MainActivity : Activity() {
     /** Cards waiting their turn, so nothing gets cut off mid-read. */
     private val queue = ArrayDeque<Card>()
     private var ears: Ears? = null
+    /** Jon's Pixel beacon (from ATLAS) tells us whether he's at the desk. */
+    private val presence = PresenceTracker()
+    private var scanner: BeaconScanner? = null
+    /** Speaks answers, only ever into headphones. */
+    private var voice: Voice? = null
     private var recognizer: SpeechRecognizer? = null
 
     private var lastPhase: DayPhase? = null
@@ -61,8 +66,9 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
         immersive()
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        voice = Voice(this)
+        val missing = wanted().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
         main.post(dayLoop)
     }
 
@@ -165,7 +171,7 @@ class MainActivity : Activity() {
 
     private fun showInfo() {
         val mirror = listOf("top-bottom", "left-right", "both", "off")[Prefs.mirror]
-        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror"))
+        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in" else "silent (no headphones)"}"))
         checkUpdate(force = true, announce = true)
     }
 
@@ -188,11 +194,23 @@ class MainActivity : Activity() {
         super.onResume()
         immersive()
         startEars()
+        startBeacon()
         checkUpdate(force = false, announce = false)
     }
 
+    override fun onDestroy() {
+        voice?.release(); voice = null
+        super.onDestroy()
+    }
+
+    private fun wanted(): List<String> = listOf(Manifest.permission.RECORD_AUDIO) +
+        if (Build.VERSION.SDK_INT >= 31) listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+
     override fun onPause() {
         ears?.stop(); ears = null
+        scanner?.stop(); scanner = null
+        voice?.stop()
         recognizer?.destroy(); recognizer = null
         engine.busy = null
         super.onPause()
@@ -200,8 +218,35 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startEars()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) startEars()
         else showCard("I can't hear", "Allow the microphone so I can hear “Atlas” and the room.")
+        startBeacon()
+    }
+
+    // ───────── Jon at the desk ─────────
+
+    private fun startBeacon() {
+        if (scanner != null) return
+        if (wanted().drop(1).any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) return
+        val s = BeaconScanner(applicationContext) { rssi -> main.post { onBeacon(rssi) } }
+        if (s.start()) scanner = s
+    }
+
+    private fun onBeacon(rssi: Int) {
+        val n = now()
+        val awayFor = presence.awayFor(n)
+        if (presence.seen(rssi, n) == PresenceTracker.Change.ARRIVED) onArrive(awayFor)
+    }
+
+    /** Jon just sat down. A small hello if he's been gone a while; nothing for a quick trip. */
+    private fun onArrive(awayFor: Long) {
+        val t = LocalDateTime.now()
+        val n = now()
+        if (DayArc.earlyWakeWindow(t)) earlyWokeOn = t.toLocalDate()
+        if (awayFor >= 5 * 60_000 && effectivePhase(t) != DayPhase.ASLEEP && engine.busy == null) {
+            engine.glance(0f, 0f, n, 1200)
+            engine.cheer(n)
+        }
     }
 
     private fun startEars() {
@@ -249,8 +294,15 @@ class MainActivity : Activity() {
         engine.energy = if (n < awakeUntil && DayArc.phase(t) == DayPhase.ASLEEP) 0.6f else DayArc.energy(t)
         engine.stirring = DayArc.stirring(t)
 
-        // Empty office: doze, whatever the time. Perk up when someone's back.
-        val dozing = (p == DayPhase.AWAKE) && sound.roomEmpty && n >= awakeUntil
+        // Doze when Jon's been away a while, or the office has gone quiet with no sign of him.
+        // If his beacon says he's here, stay awake — he's just working quietly. Perk up when he's back.
+        presence.tick(n)
+        val drowsy = when (presence.state) {
+            PresenceTracker.State.HERE -> false
+            PresenceTracker.State.AWAY -> presence.awayFor(n) > 10 * 60_000 || sound.roomEmpty
+            PresenceTracker.State.UNKNOWN -> sound.roomEmpty
+        }
+        val dozing = (p == DayPhase.AWAKE) && drowsy && n >= awakeUntil
         if (wasDozing && !dozing && p == DayPhase.AWAKE) engine.perform(Trick.BOUNCE, n)
         wasDozing = dozing
         engine.dozing = dozing
@@ -288,6 +340,8 @@ class MainActivity : Activity() {
         }
         // Updates: quietly, at most every 30 minutes.
         if (t.second == 30) checkUpdate(force = false, announce = false)
+        // Bluetooth may have been off when we started; try the beacon again now and then.
+        if (scanner == null && t.second == 15) startBeacon()
     }
 
     private fun morningCard() {
@@ -305,6 +359,7 @@ class MainActivity : Activity() {
 
     private fun onWake() {
         val n = now()
+        voice?.stop()
         engine.notice(n)
         engine.busy = Mood.LISTENING
         hideStatus()
@@ -390,11 +445,19 @@ class MainActivity : Activity() {
             is Reply.Card -> {
                 val conversational = talkCard
                 present(Card(reply.title, reply.body, img, lastAsked))
-                if (conversational) startFollowUp() else doneTalking()
+                // Spoken too, but only if headphones are in. The card stays up while it talks,
+                // and the follow-up window opens when it's finished.
+                val speaking = conversational && voice?.say(reply.body) {
+                    main.removeCallbacks(dismissRunnable)
+                    main.postDelayed(dismissRunnable, 5000)
+                    startFollowUp()
+                } == true
+                if (speaking) main.removeCallbacks(dismissRunnable)
+                else if (conversational) startFollowUp() else doneTalking()
             }
             is Reply.DoTrick -> { doneTalking(); closeTalk(); main.postDelayed({ engine.perform(reply.trick, now()) }, 500) }
             Reply.Cheer -> { doneTalking(); closeTalk(); main.postDelayed({ engine.cheer(now()) }, 500) }
-            Reply.Cancel -> { doneTalking(); closeTalk() }
+            Reply.Cancel -> { voice?.stop(); doneTalking(); closeTalk() }
             Reply.Flip -> { doneTalking(); closeTalk(); Prefs.mirror = (Prefs.mirror + 1) % 4; applyMirror()
                 present(Card("Mirror", listOf("Flipped top to bottom", "Flipped left to right", "Flipped both ways", "Not flipped")[Prefs.mirror] + ". Say “flip the screen” again to try the next way.")) }
             Reply.Nap -> { doneTalking(); napUntil = n + 30 * 60_000; awakeUntil = 0; done("", "Napping for half an hour. Say “Atlas” if you need me.", 6) }
