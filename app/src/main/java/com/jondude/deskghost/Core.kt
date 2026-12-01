@@ -11,6 +11,8 @@ const val HERMES = "http://100.67.98.121:8643/hermes/v1"
 /** Kokoro voice on Obelisk (OpenAI-speech-shaped), the same one ATLAS uses. */
 const val KOKORO = "http://100.65.202.81:8880/v1"
 const val KOKORO_VOICE = "am_eric"
+/** The hub on Obelisk that every app reports to (ATLAS reads it), so DeskGhost is part of one agent. */
+const val OBELISK_HUB = "http://100.65.202.81:8765"
 
 /** Where DeskGhost sits (Edinboro, PA), for the weather. */
 const val HOME_LAT = 41.874

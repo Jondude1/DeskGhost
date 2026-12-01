@@ -184,7 +184,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun showInfo() {
         val mirror = listOf("top-bottom", "left-right", "both", "off")[Prefs.mirror]
-        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nLight: ${if (lux < 0) "no sensor" else "${lux.toInt()} lux (room ~${light.dayLevel.toInt()})"}${if (lightsOut) " — lights out" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in · ${voice?.lastEngine}" else "silent (no headphones)"}"))
+        present(Card("DeskGhost ${BuildConfig.VERSION_NAME}", "Brain: Hermes via Athena\nEars: ${ears?.status ?: "off"}\nMirror: $mirror\nJon: ${presence.state.name.lowercase()}${presence.rssi?.let { " (${it.toInt()} dBm)" } ?: ""}${if (scanner == null) " — beacon scan off" else ""}\nHub: ${Hub.status}\nLight: ${if (lux < 0) "no sensor" else "${lux.toInt()} lux (room ~${light.dayLevel.toInt()})"}${if (lightsOut) " — lights out" else ""}\nVoice: ${if (voice?.headphonesIn() == true) "headphones in · ${voice?.lastEngine}" else "silent (no headphones)"}"))
         checkUpdate(force = true, announce = true)
     }
 
@@ -269,6 +269,19 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun saveReminders() { Prefs.reminders = Reminders.save(reminders) }
 
+    /**
+     * Jon's away from the desk: give the reminder to ATLAS as urgent so it finds him wherever he is.
+     * Once the hub has it, the desk stops nagging; if the hub can't be reached, the desk keeps it.
+     */
+    private fun handOff(list: List<Reminder>) {
+        work.execute {
+            val sent = list.filter { Hub.report("Reminder", it.what, urgent = true, key = "reminder-${it.at}") }
+            if (sent.isNotEmpty()) main.post {
+                reminders.removeAll { r -> sent.any { it.at == r.at && it.what == r.what } }; saveReminders()
+            }
+        }
+    }
+
     private fun tickReminders(n: Long) {
         val due = reminders.filter { !it.fired && it.at <= n }
         if (due.isNotEmpty()) {
@@ -277,6 +290,7 @@ class MainActivity : Activity(), SensorEventListener {
             awakeUntil = maxOf(awakeUntil, n + 10 * 60_000)
             lastNag = n
             val text = due.joinToString("\n") { it.what }
+            if (presence.state == PresenceTracker.State.AWAY) handOff(due)
             engine.notice(n)
             present(Card("Reminder", text, null, "Say “Atlas, done” when it's handled"))
             if (engine.busy == null) voice?.say("Reminder. $text")
@@ -337,11 +351,21 @@ class MainActivity : Activity(), SensorEventListener {
         if (presence.seen(rssi, n) == PresenceTracker.Change.ARRIVED) onArrive(awayFor)
     }
 
+    private fun clockNow() = LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("h:mm a"))
+
+    /** Tell the hub (and so the rest of Atlas) that Jon left the desk. */
+    private fun onLeft() {
+        val c = clockNow()
+        work.execute { Hub.report("Desk", "Jon left his desk at $c.", key = "desk-presence") }
+    }
+
     /** Jon just sat down. A small hello if he's been gone a while; nothing for a quick trip. */
     private fun onArrive(awayFor: Long) {
         val t = LocalDateTime.now()
         val n = now()
         if (DayArc.earlyWakeWindow(t)) earlyWokeOn = t.toLocalDate()
+        val c = clockNow()
+        work.execute { Hub.atDesk(); Hub.report("Desk", "Jon got to his desk at $c.", key = "desk-presence") }
         if (awayFor >= 5 * 60_000 && effectivePhase(t) != DayPhase.ASLEEP && engine.busy == null) {
             engine.glance(0f, 0f, n, 1200)
             engine.cheer(n)
@@ -398,7 +422,7 @@ class MainActivity : Activity(), SensorEventListener {
 
         // Doze when Jon's been away a while, or the office has gone quiet with no sign of him.
         // If his beacon says he's here, stay awake — he's just working quietly. Perk up when he's back.
-        presence.tick(n)
+        if (presence.tick(n) == PresenceTracker.Change.LEFT) onLeft()
         val drowsy = when (presence.state) {
             PresenceTracker.State.HERE -> false
             PresenceTracker.State.AWAY -> presence.awayFor(n) > 10 * 60_000 || sound.roomEmpty
@@ -533,7 +557,14 @@ class MainActivity : Activity(), SensorEventListener {
         if (talkCard) panel.update(Card("Thinking…", "“$text”"))
         lastAsked = text
         work.execute {
-            val reply = Brain.local(text) ?: Brain.ask(text)
+            val reply = Brain.local(text) ?: Brain.ask(text, whereNow())
+            // Into the shared log on Obelisk, so the rest of Atlas knows what was said at the desk.
+            Hub.log("Jon", text)
+            when (reply) {
+                is Reply.Card -> Hub.log("Atlas", listOf(reply.title, reply.body).filter { it.isNotBlank() }.joinToString(": "))
+                is Reply.Remind -> if (reply.r.at > 0) Hub.log("Atlas", "Reminder set for ${Reminders.clock(reply.r.at)}: ${reply.r.what}")
+                else -> {}
+            }
             // Fetch any picture before presenting, so the card arrives whole.
             val img = (reply as? Reply.Card)?.imageUrl?.let { Net.bitmap(it) }
             main.post { apply(reply, img) }
@@ -541,6 +572,16 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private var lastAsked = ""
+
+    private fun whereNow(): String {
+        val t = LocalDateTime.now()
+        val at = when (presence.state) {
+            PresenceTracker.State.HERE -> "Jon is at his desk at the office."
+            PresenceTracker.State.AWAY -> "Jon just asked from his office desk."
+            PresenceTracker.State.UNKNOWN -> "Jon is at his office desk."
+        }
+        return "$at It's ${t.format(java.time.format.DateTimeFormatter.ofPattern("h:mm a 'on' EEEE"))}."
+    }
 
     private fun apply(reply: Reply, img: android.graphics.Bitmap? = null) {
         val n = now()

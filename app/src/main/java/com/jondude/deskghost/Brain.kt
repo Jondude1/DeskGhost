@@ -27,7 +27,9 @@ sealed class Reply {
  */
 object Brain {
     private const val SYSTEM = "You are Atlas, speaking through DeskGhost, a pair of animated eyes on Jon's office desk. " +
-        "Your reply is shown on a card for about ten seconds in big type, never spoken. Answer in at most two short sentences " +
+        "You are the same Atlas Jon talks to through his glasses, earbuds and phone; this is just your desk body. " +
+        "Keep his work accounts and systems out of it. " +
+        "Your reply is shown on a card for about ten seconds in big type, and read aloud when his earbuds are in. Answer in at most two short sentences " +
         "(under 30 words), plain text, no markdown. If a picture would genuinely help (a place, a thing, a diagram), put one direct " +
         "image URL (ending .jpg, .png or .webp) alone on the last line."
 
@@ -81,8 +83,9 @@ object Brain {
     }
 
     /** Off the main thread. Everything goes to Hermes through Athena's passthrough. */
-    fun ask(text: String): Reply.Card {
-        val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", SYSTEM))
+    /** [where] is a line of live context, e.g. "Jon is at his desk. It's 2:14 PM on Tuesday." */
+    fun ask(text: String, where: String = ""): Reply.Card {
+        val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", if (where.isBlank()) SYSTEM else "$SYSTEM\n\nRight now: $where"))
         history.forEach { (u, a) ->
             msgs.put(JSONObject().put("role", "user").put("content", u))
             msgs.put(JSONObject().put("role", "assistant").put("content", a))
