@@ -23,6 +23,8 @@ sealed class Reply {
     object Hush : Reply()
     object Status : Reply()
     object Unhush : Reply()
+    /** Build and show a 3D hologram of [subject]; null means show the last one again. */
+    data class Hologram(val subject: String?) : Reply()
 }
 
 /**
@@ -57,6 +59,7 @@ object Brain {
             t in setOf("done", "got it", "i did it", "did it", "i'm done", "finished", "it's done", "all done", "i did") -> Reply.Done
             t in setOf("snooze", "later", "remind me later", "not now", "in a bit", "snooze it") -> Reply.Snooze
             has("my reminders", "any reminders", "what reminders") -> Reply.ListReminders
+            hologramAsk(t) != null -> Reply.Hologram(hologramAsk(t)!!.ifBlank { null })
             t in setOf("status", "status report", "system status", "systems status", "systems check", "system check", "run diagnostics", "diagnostics")
                 || has("how are my systems", "systems report", "status report") -> Reply.Status
             has("surprise me", "say something", "entertain me", "talk to me", "i'm bored", "im bored") -> Reply.DoMoment(null)
@@ -94,6 +97,19 @@ object Brain {
             }
             else -> null
         }
+    }
+
+    private val HOLO_A = Regex("^(?:atlas )?(?:please )?(?:can you |could you )?(?:show|make|create|build|project|give|display|generate|design)(?: me)?(?: a| an| the| some)?(?: 3d| three d)? holograms?(?: of| for| showing)?(?: a| an| the)? ?(.*)$")
+    private val HOLO_B = Regex("^(?:atlas )?(?:please )?(?:show|make|create|build|project|give|display|generate)(?: me)?(?: a| an| the)? (.+?) hologram$")
+    private val HOLO_C = Regex("^(?:atlas )?(?:a )?hologram (?:of|for) (?:a |an |the )?(.+)$")
+
+    /** The subject of a hologram request ("" = its choice, "AGAIN" = replay), or null if it isn't one. [t] is already normalised. */
+    fun hologramAsk(t: String): String? {
+        if (Regex("\\b(hologram again|that hologram|last hologram|previous hologram)\\b").containsMatchIn(t)) return ""
+        HOLO_A.find(t)?.let { m -> return m.groupValues[1].trim().ifBlank { "anything you like, surprise me" } }
+        HOLO_B.find(t)?.let { return it.groupValues[1].trim() }
+        HOLO_C.find(t)?.let { return it.groupValues[1].trim() }
+        return null
     }
 
     val TRICKS = listOf(Trick.WINK, Trick.SPIRAL, Trick.CROSS, Trick.DANCE, Trick.LAUGH, Trick.BOUNCE, Trick.LOOK_AROUND)
@@ -180,6 +196,27 @@ object Brain {
         } catch (_: Exception) {}
         Regex("""!\[[^\]]*]\((https?://[^)\s]+)\)""").find(text)?.let { return it.groupValues[1] }
         return IMG.find(text)?.value
+    }
+
+    private const val HOLO_SPEC = "Design a 3D wireframe hologram for a spinning display. Reply with ONE JSON object only, no prose, no code fences: " +
+        "{\"title\": \"2-4 words\", \"parts\": [{\"pts\": [[x,y,z],...], \"closed\": false}, ...], \"labels\": [{\"t\": \"word\", \"p\": [x,y,z]}, ...]}. " +
+        "Each part is one connected line of 2-40 points; closed:true joins the last point back to the first. Use 20-60 parts and at most 6 short labels. " +
+        "Coordinates are numbers from -1 to 1 centred on 0,0,0 (x right, y DOWN, z toward the viewer); fill about -0.9..0.9. " +
+        "It spins, so make it truly three-dimensional and recognisable from every side: use rings, cross-sections, ribs, spines, limbs and fins with real depth, " +
+        "not a flat drawing. Simple, bold and clean beats detailed."
+
+    /** Blocking. A model for [subject]: built locally for common shapes, otherwise designed by Hermes. Null if that fails. */
+    fun hologram(subject: String, where: String): HoloModel? {
+        Holo.builtin(subject)?.let { return it }
+        val sys = "You are Atlas, Jon's one AI, making something for him to look at. You are speaking through a body right now.\n$body\n$HOLO_SPEC" +
+            if (where.isBlank()) "" else "\nRight now: $where"
+        repeat(2) {
+            val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", sys))
+                .put(JSONObject().put("role", "user").put("content", "Hologram of: $subject"))
+            val res = complete(msgs, 90_000)
+            if (res.code in 200..299) parse(res.body)?.let { Holo.parse(it) }?.let { return it }
+        }
+        return null
     }
 
     private fun momentSystem() = "You are Atlas, Jon's one AI, doing something on your own, unasked, to brighten his time. " +

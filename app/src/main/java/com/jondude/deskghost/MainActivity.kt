@@ -41,6 +41,8 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var panel: CardPanel
     private lateinit var status: TextView
     private lateinit var holo: HologramView
+    private lateinit var hmodel: HoloModelView
+    private var lastHolo: HoloModel? = null
     /** True while the card on screen is the live listening/answer card for a conversation. */
     private var talkCard = false
     /** Listening for a follow-up question after an answer, without the wake word. */
@@ -135,6 +137,8 @@ class MainActivity : Activity(), SensorEventListener {
         root.addView(status, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(dp(24), 0, dp(24), dp(14)) })
         holo = HologramView(this)
         root.addView(holo, FrameLayout.LayoutParams(-1, -1))
+        hmodel = HoloModelView(this)
+        root.addView(hmodel, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutPanel() }
         applyMirror()
@@ -606,7 +610,7 @@ class MainActivity : Activity(), SensorEventListener {
      * 30 minutes before it hands over to a different one; while Jon's away, a session ends in a doze.
      */
     private fun tickSaver(n: Long, t: LocalDateTime, p: DayPhase, drowsy: Boolean) {
-        val busy = panel.visibility == View.VISIBLE || holo.visibility == View.VISIBLE || engine.busy != null ||
+        val busy = panel.visibility == View.VISIBLE || holo.visibility == View.VISIBLE || hmodel.visibility == View.VISIBLE || engine.busy != null ||
             status.visibility == View.VISIBLE || momentBusy || p != DayPhase.AWAKE
         if (busy) { lastBusy = n; if (saver.active) endSaver(); return }
         if (saver.active) {
@@ -667,6 +671,42 @@ class MainActivity : Activity(), SensorEventListener {
         }
     }
 
+    // ───────── Holograms on request ─────────
+
+    /** "Atlas, show me a hologram of a dragon": designs it (or builds a common shape locally) and projects it, spinning. */
+    private fun runHologram(subject: String?) {
+        val n = now()
+        lastInteraction = n
+        endSaver()
+        val again = if (subject == null) lastHolo else null
+        if (subject == null && again == null) { done("", "Ask me for one first.", 3); return }
+        engine.busy = Mood.THINKING
+        face.animate().alpha(0.12f).setDuration(400).start()
+        hmodel.onDone = {
+            face.animate().alpha(1f).setDuration(500).start()
+            engine.busy = null; engine.glance(0f, 0f, now(), 1200)
+            ears?.resume()
+        }
+        showStatus("Building a hologram…")
+        val where = whereNow()
+        work.execute {
+            val m = again ?: Brain.hologram(subject ?: "", where)
+            main.post {
+                hideStatus()
+                if (m == null) {
+                    face.animate().alpha(1f).setDuration(300).start()
+                    done("", "I couldn't build that one.", 4)
+                } else {
+                    lastHolo = m
+                    hmodel.show(m)
+                    engine.glance(0f, -0.2f, now(), 3000)
+                    voice?.say(if (again != null) "Here it is again." else "Here's ${m.title.ifBlank { "your hologram" }}.")
+                    Hub.logAsync("Atlas", "Hologram: ${m.title}")
+                }
+            }
+        }
+    }
+
     /** Full brightness until then (one snap). */
     private var brightUntil = 0L
 
@@ -680,6 +720,7 @@ class MainActivity : Activity(), SensorEventListener {
         when {
             endSaver() -> { engine.notice(n); return }
             holo.visibility == View.VISIBLE -> { voice?.stop(); holo.close(); return }
+            hmodel.visibility == View.VISIBLE -> { voice?.stop(); hmodel.close(); return }
             reminders.any { it.fired } -> {
                 reminders.removeAll { it.fired }; saveReminders()
                 voice?.stop(); if (panel.visibility == View.VISIBLE) dismissCard()
@@ -1045,6 +1086,7 @@ class MainActivity : Activity(), SensorEventListener {
                 runMoment(k, asked = true)
             }
             Reply.Status -> { closeTalk(); runStatus() }
+            is Reply.Hologram -> { closeTalk(); runHologram(reply.subject) }
             Reply.Hush -> { hushUntil = n + 2 * 60 * 60_000; done("", "Okay. I'll keep to myself for a couple of hours.", 4) }
             Reply.Unhush -> { hushUntil = 0; engine.cheer(n); done("", "Yay. I've got things to tell you.", 4) }
             Reply.ListReminders -> {
