@@ -2,7 +2,12 @@ package com.jondude.deskghost
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.view.View
@@ -169,6 +174,15 @@ object Holo {
 class HoloModelView(ctx: Context) : View(ctx) {
     var onDone: (() -> Unit)? = null
     private var model: HoloModel? = null
+    /** A Gemini-made turntable sheet: [cols] x [rows] frames of one object turning a full 360. */
+    private var sheet: Bitmap? = null
+    private var cols = 5
+    private var rows = 3
+    private val pic = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        // Pepper's ghost shows only light: crush the near-blacks to true black and lift the brights.
+        colorFilter = ColorMatrixColorFilter(ColorMatrix(floatArrayOf(
+            1.35f, 0f, 0f, 0f, -28f, 0f, 1.35f, 0f, 0f, -28f, 0f, 0f, 1.35f, 0f, -28f, 0f, 0f, 0f, 1f, 0f)))
+    }
     private var t0 = 0L
     private var until = 0L
     private var closing = false
@@ -179,10 +193,18 @@ class HoloModelView(ctx: Context) : View(ctx) {
     init { visibility = GONE; setBackgroundColor(Color.TRANSPARENT); setOnClickListener { close() } }
 
     fun show(m: HoloModel, holdMs: Long = 50_000) {
+        if (m.parts.isNotEmpty()) sheet = null
         model = m; t0 = System.currentTimeMillis(); until = t0 + holdMs; closing = false
         animate().cancel(); alpha = 0f; visibility = VISIBLE
         animate().alpha(1f).setDuration(600).start()
         invalidate()
+    }
+
+    /** Plays the sheet as a looping turntable: each frame crossfades into the next, with a slow float. */
+    fun showSheet(bmp: Bitmap, cols: Int = 5, rows: Int = 3, holdMs: Long = 60_000) {
+        sheet = bmp; this.cols = cols; this.rows = rows
+        show(HoloModel("", emptyList()), holdMs)
+        model = null
     }
 
     fun close() {
@@ -192,7 +214,32 @@ class HoloModelView(ctx: Context) : View(ctx) {
         animate().alpha(0f).setDuration(500).withEndAction { visibility = GONE; alpha = 1f; closing = false; onDone?.invoke() }.start()
     }
 
+    private fun drawSheet(c: Canvas, bmp: Bitmap, el: Float) {
+        val n = cols * rows
+        val cw = bmp.width / cols; val ch = bmp.height / rows
+        val pos = (el * 4.5f) % n            // 4.5 frames a second: a turn in a little over three seconds
+        val i = pos.toInt(); val f = pos - i
+        val w = width.toFloat(); val h = height.toFloat()
+        val s = min(w * 0.92f / cw, h * 0.86f / ch)
+        val dw = cw * s; val dh = ch * s
+        val bob = sin(el * 1.3f) * h * 0.012f
+        val dst = RectF((w - dw) / 2, (h - dh) / 2 + bob, (w + dw) / 2, (h + dh) / 2 + bob)
+        fun src(k: Int) = Rect((k % cols) * cw, (k / cols) * ch, (k % cols) * cw + cw, (k / cols) * ch + ch)
+        pic.alpha = 255
+        c.drawBitmap(bmp, src(i % n), dst, pic)
+        pic.alpha = (255 * f).toInt()
+        c.drawBitmap(bmp, src((i + 1) % n), dst, pic)
+        postInvalidateOnAnimation()
+    }
+
     override fun onDraw(c: Canvas) {
+        val bmp = sheet
+        if (bmp != null) {
+            val now = System.currentTimeMillis()
+            if (now > until) { close(); return }
+            drawSheet(c, bmp, (now - t0) / 1000f)
+            return
+        }
         val m = model ?: return
         val now = System.currentTimeMillis()
         if (now > until) { close(); return }

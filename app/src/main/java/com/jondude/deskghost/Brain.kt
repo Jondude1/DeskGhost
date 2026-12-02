@@ -219,6 +219,27 @@ object Brain {
         return null
     }
 
+    /**
+     * Blocking, up to about five minutes. Asks the hub on Nexus to have Gemini make a 5x3 turntable sheet of [subject]
+     * (Gemini website, Jon's own subscription) and returns the picture, or null if the hub, Gemini or the sign-in isn't available.
+     */
+    fun hologramSheet(subject: String): android.graphics.Bitmap? {
+        val r = Net.postJson("$OBELISK_HUB/atlas/hologram", JSONObject().put("subject", subject).toString(), 10_000, 3000)
+        if (r.code !in 200..299) return null
+        val id = try { JSONObject(r.body).getString("id") } catch (_: Exception) { return null }
+        val end = System.currentTimeMillis() + 300_000
+        while (System.currentTimeMillis() < end) {
+            val s = Net.get("$OBELISK_HUB/atlas/hologram/$id", 8000)
+            if (s.code !in 200..299) return null
+            when (try { JSONObject(s.body).optString("status") } catch (_: Exception) { "error" }) {
+                "done" -> return Net.bitmap("$OBELISK_HUB/atlas/hologram/$id/sheet.png", 2400)
+                "error" -> return null
+            }
+            Thread.sleep(3000)
+        }
+        return null
+    }
+
     private fun momentSystem() = "You are Atlas, Jon's one AI, doing something on your own, unasked, to brighten his time. " +
         "You are speaking through a body right now.\n$body\nKeep his work and work accounts out of it. " +
         "Reply with ONE JSON object only, no prose, no code fences."

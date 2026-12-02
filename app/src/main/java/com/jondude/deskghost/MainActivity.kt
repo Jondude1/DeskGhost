@@ -43,6 +43,7 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var holo: HologramView
     private lateinit var hmodel: HoloModelView
     private var lastHolo: HoloModel? = null
+    private var lastSheet: android.graphics.Bitmap? = null
     /** True while the card on screen is the live listening/answer card for a conversation. */
     private var talkCard = false
     /** Listening for a follow-up question after an answer, without the wake word. */
@@ -678,7 +679,7 @@ class MainActivity : Activity(), SensorEventListener {
         val n = now()
         lastInteraction = n
         endSaver()
-        val again = if (subject == null) lastHolo else null
+        val again = if (subject == null) (lastSheet ?: lastHolo) else null
         if (subject == null && again == null) { done("", "Ask me for one first.", 3); return }
         engine.busy = Mood.THINKING
         face.animate().alpha(0.12f).setDuration(400).start()
@@ -687,17 +688,27 @@ class MainActivity : Activity(), SensorEventListener {
             engine.busy = null; engine.glance(0f, 0f, now(), 1200)
             ears?.resume()
         }
-        showStatus("Building a hologram…")
+        showStatus("Asking Gemini for a hologram… about a minute")
         val where = whereNow()
         work.execute {
-            val m = again ?: Brain.hologram(subject ?: "", where)
+            val sheet = if (again == null) Brain.hologramSheet(subject ?: "") else null
+            // Gemini first; if the hub or Gemini isn't available, the wireframe model still works.
+            val m = if (sheet != null) null else if (again is HoloModel) again else if (again != null) null else Brain.hologram(subject ?: "", where)
+            val replaySheet = again as? android.graphics.Bitmap
             main.post {
                 hideStatus()
-                if (m == null) {
+                val pic = sheet ?: replaySheet
+                if (pic != null) {
+                    lastSheet = pic; lastHolo = null
+                    hmodel.showSheet(pic)
+                    engine.glance(0f, -0.2f, now(), 3000)
+                    voice?.say(if (replaySheet != null) "Here it is again." else "Here you go.")
+                    Hub.logAsync("Atlas", "Hologram (Gemini): $subject")
+                } else if (m == null) {
                     face.animate().alpha(1f).setDuration(300).start()
                     done("", "I couldn't build that one.", 4)
                 } else {
-                    lastHolo = m
+                    lastHolo = m; lastSheet = null
                     hmodel.show(m)
                     engine.glance(0f, -0.2f, now(), 3000)
                     voice?.say(if (again != null) "Here it is again." else "Here's ${m.title.ifBlank { "your hologram" }}.")
