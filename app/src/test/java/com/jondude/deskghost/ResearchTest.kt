@@ -188,4 +188,98 @@ class ResearchTest {
         assertNotNull(back.firstOrNull { it.updateOf == "z" })
         assertFalse(back[1].told)
     }
+
+    // ───────── The Nexus research service (lifeos_server.py, port 8766) ─────────
+
+    /** A job view exactly as the service sends it from GET /research/{id} once it's done. */
+    private val serviceView = JSONObject("""
+      {"id":"r7","job_id":"r7","topic":"quiet keyboards","follow_up":"","base":"","title":"Quiet mechanical keyboards",
+       "state":"done","stage":"Done","sources":9,"blocks":5,"summary":"The **Keychron Q1** is the quietest [1]. Two others are close [2, 3].",
+       "error":"","note":"Research/Quiet mechanical keyboards.md","started":1765000000.25,"updated":1765000300.0,"finished":1765000300.0,
+       "stages":["Planning","Searching","Reading","Building the report","Done"],
+       "report":{"need":"quiet keyboards","title":"Quiet mechanical keyboards","kind":"research",
+         "summary":"The **Keychron Q1** is the quietest [1]. Two others are close [2, 3].",
+         "blocks":[
+           {"type":"text","title":"Key points","text":"- Lubed switches help most [1]\n- O-rings help less [2]"},
+           {"type":"text","title":"Why it's quiet","text":"Gasket mounts soak up the clack [3]."},
+           {"type":"chart","title":"Loudness","kind":"bar","labels":["Q1","K2"],"values":[38.0,44.0],"unit":"dB"},
+           {"type":"chart","title":"Price over time","kind":"line","labels":["2023","2024","2025"],"values":[199,179,169],"unit":"$"},
+           {"type":"numbers","title":"By the numbers","items":[
+             {"label":"Quietest","value":"38","unit":"dB","note":"typing test [1]"},
+             {"label":"Price","value":"169","unit":"$","note":""},
+             {"label":"Share","value":"12","unit":"%","note":""}]},
+           {"type":"image","title":"The Q1","url":"https://example.com/q1.jpg","caption":"Q1 in walnut"},
+           {"type":"sources","title":"Sources","items":[{"title":"RTINGS","url":"https://www.rtings.com/k"},{"title":"Keychron","url":"https://keychron.com/q1"}]}]}}
+    """.trimIndent())
+
+    @Test fun readsTheServiceJobView() {
+        val j = Research.parseJob(serviceView)!!
+        assertEquals("r7", j.id)
+        assertEquals(Research.State.DONE, j.state)
+        assertEquals("Quiet mechanical keyboards", j.title)
+        assertEquals("Quiet mechanical keyboards", j.shown)
+        assertEquals("", j.followUp)
+        assertEquals(1_765_000_000_250L, j.startedAt)
+        assertEquals(9, j.sources)
+        val r = j.report!!
+        assertEquals("Quiet mechanical keyboards", r.title)
+        assertEquals(
+            listOf(Research.Block.Kind.LIST, Research.Block.Kind.TEXT, Research.Block.Kind.CHART, Research.Block.Kind.CHART,
+                Research.Block.Kind.FIGURES, Research.Block.Kind.IMAGE, Research.Block.Kind.SOURCES),
+            r.blocks.map { it.kind })
+        // Key points arrive as "- " lines in a text block and are drawn as a list, citations kept.
+        assertEquals(listOf("Lubed switches help most [1]", "O-rings help less [2]"), r.blocks[0].items)
+        assertEquals(listOf("Q1" to 38.0, "K2" to 44.0), r.blocks[2].bars)
+        assertFalse(r.blocks[2].line)
+        assertTrue(r.blocks[3].line)
+        assertEquals("$", r.blocks[3].unit)
+        assertEquals(listOf("38 dB", "$169", "12%"), r.blocks[4].figures.map { it.value })
+        assertEquals("typing test [1]", r.blocks[4].figures[0].note)
+        assertEquals(listOf("RTINGS", "Keychron"), r.blocks.last().sources.map { it.title })
+    }
+
+    @Test fun aFollowUpJobShowsWhatWasAsked() {
+        val j = Research.parseJob(JSONObject("""{"id":"r8","topic":"quiet keyboards","follow_up":"what about wireless ones?","base":"r7","title":null,"state":"working","stage":"Searching","sources":2,"blocks":0,"started":1765001000}"""))!!
+        assertEquals("what about wireless ones?", j.followUp)
+        assertEquals("r7", j.base)
+        assertEquals("", j.title)
+        assertEquals("what about wireless ones?", j.shown)
+        assertEquals(1, Research.stageIndex(j.stage))
+        assertEquals(1, Research.parseJobs("""{"jobs":[{"id":"r8","topic":"t","state":"working"}]}""").size)
+    }
+
+    @Test fun citationsAreFoundAndStrippedForSpeech() {
+        val s = "The Q1 is quietest [1]. Two others are close [2, 3] and cheap [4-6]."
+        assertEquals("The Q1 is quietest. Two others are close and cheap.", Research.stripCites(s))
+        assertEquals(listOf("1", "2,3", "4-6"), Research.cites(s).map { it.second })
+        val first = Research.cites(s).first().first
+        assertEquals(" [1]", s.substring(first.first, first.last + 1))
+        assertTrue(Research.cites("No marks here, [x] or [].").isEmpty())
+        val done = Research.doneLine(Research.parseJob(serviceView)!!)
+        assertFalse(done.contains("["))
+        assertTrue(done.contains("The Keychron Q1 is the quietest."))
+    }
+
+    @Test fun plainBulletsStayTextUnlessTheyAreAllBullets() {
+        val mixed = Research.parseBlock(JSONObject("""{"type":"text","text":"Intro line.\n- one\n- two"}"""))!!
+        assertEquals(Research.Block.Kind.TEXT, mixed.kind)
+        val one = Research.parseBlock(JSONObject("""{"type":"text","text":"- only one"}"""))!!
+        assertEquals(Research.Block.Kind.TEXT, one.kind)
+        assertNull(Research.parseBlock(JSONObject("""{"type":"numbers","items":[{"note":"no label"}]}""")))
+    }
+
+    @Test fun stoppingResearch() {
+        assertEquals(Research.Ask.Cancel(""), Research.classify("stop the research", reportOpen = false, canRetry = false))
+        assertEquals(Research.Ask.Cancel("keyboard"), Research.classify("Atlas, cancel the keyboard research", reportOpen = false, canRetry = false))
+        assertTrue(Research.classify("cancel the research on desks", reportOpen = true, canRetry = false) is Research.Ask.Cancel)
+        assertNull(Research.classify("stop the music", reportOpen = false, canRetry = false))
+    }
+
+    @Test fun refusalsInPlainWords() {
+        assertTrue(Research.refusedLine(403, "only your own devices on your tailnet can use this").contains("one of your devices"))
+        assertTrue(Research.refusedLine(409, "That report hasn't finished yet.").contains("still being written"))
+        assertTrue(Research.refusedLine(404, "That report isn't on Nexus any more.").contains("isn't on Nexus"))
+        assertEquals("Nexus turned that down: What should I research?", Research.refusedLine(400, "What should I research?"))
+        assertEquals("Nexus turned the research down (500).", Research.refusedLine(500, ""))
+    }
 }

@@ -13,6 +13,8 @@ const val KOKORO = "http://100.65.202.81:8880/v1"
 const val KOKORO_VOICE = "am_eric"
 /** The hub on Obelisk that every app reports to (ATLAS reads it), so DeskGhost is part of one agent. */
 const val OBELISK_HUB = "http://100.65.202.81:8765"
+/** The Life OS service on Nexus (nexus/lifeos_server.py in Life-OS): research jobs shared with Life OS. Lets tailnet devices in. */
+const val LIFEOS_SERVICE = "http://100.65.202.81:8766"
 
 /** Where DeskGhost sits (Edinboro, PA), for the weather. */
 const val HOME_LAT = 41.874
