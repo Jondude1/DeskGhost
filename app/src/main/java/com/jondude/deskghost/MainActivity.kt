@@ -1178,53 +1178,89 @@ class MainActivity : Activity(), SensorEventListener {
         Hub.logAsync("Jon", text)
         when (ask) {
             is Research.Ask.Start -> startResearch(ask.topic)
-            is Research.Ask.FollowUp -> startResearch(ask.text, updateOf = reportJob, parentTopic = reportTopic)
+            is Research.Ask.FollowUp -> startResearch(reportTopic, followUp = ask.text, base = reportJob)
             Research.Ask.Retry -> {
                 val p = try { org.json.JSONObject(Prefs.researchPending) } catch (_: Exception) { null }
                 Prefs.researchPending = ""
                 val topic = p?.optString("topic").orEmpty()
-                if (topic.isBlank()) done("", "There's nothing waiting to try again.", 4)
-                else startResearch(topic, p?.optString("update_of")?.ifBlank { null }, p?.optString("parent_topic")?.ifBlank { null })
+                val follow = p?.optString("follow_up").orEmpty()
+                if (topic.isBlank() && follow.isBlank()) done("", "There's nothing waiting to try again.", 4)
+                else startResearch(topic, follow.ifBlank { null }, p?.optString("base")?.ifBlank { null })
             }
             is Research.Ask.Status -> answerResearch(ask.about, show = false)
             is Research.Ask.Show -> answerResearch(ask.about, show = true)
+            is Research.Ask.Cancel -> cancelResearch(ask.about)
         }
     }
 
-    /** Post a job and put the board up right away; the eyes watch it work. Silent: the board is the confirmation. */
-    private fun startResearch(topic: String, updateOf: String? = null, parentTopic: String? = null) {
+    /**
+     * Post a job and put the board up right away; the eyes watch it work. Silent: the board is the confirmation.
+     * With [base], it's a follow-up ([followUp] is what Jon asked) that updates that report.
+     */
+    private fun startResearch(topic: String, followUp: String? = null, base: String? = null) {
         val n = now()
-        val update = !updateOf.isNullOrBlank()
-        val shown = Research.Job("", if (update) "${parentTopic ?: reportTopic}: $topic" else topic,
-            Research.State.WORKING, "Planning", 0, 0, null, "")
-        openBoard(shown.copy(id = "posting-$n"))
-        Hub.logAsync("Atlas", if (update) "Updating the research on ${parentTopic ?: "the report"}: $topic" else "Researching: $topic")
+        val update = !base.isNullOrBlank() && !followUp.isNullOrBlank()
+        val shown = Research.Job("posting-$n", topic, Research.State.WORKING, "Planning", 0, 0, null, "", startedAt = n,
+            title = if (update) reportTitleFor(base!!) else "", followUp = if (update) followUp!! else "", base = base.orEmpty())
+        openBoard(shown)
+        Hub.logAsync("Atlas", if (update) "Updating the research on ${Research.shortTopic(topic)}: $followUp" else "Researching: $topic")
         researchIo.execute {
-            val posted = Research.Client.start(topic, updateOf, parentTopic)
+            val posted = Research.Client.start(topic, followUp, base)
             main.post {
+                val onBoard = research.mode == ResearchPanel.Mode.BOARD && research.jobId == shown.id
                 when (posted) {
                     is Research.Client.Posted.Ok -> {
                         Prefs.researchPending = ""
-                        tracked.removeAll { it.id == posted.id }
-                        tracked.add(0, Research.Tracked(posted.id, shown.topic, n, updateOf = updateOf.orEmpty()))
+                        val job = (posted.job ?: shown.copy(id = posted.id)).let {
+                            it.copy(topic = it.topic.ifBlank { topic }, startedAt = if (it.startedAt > 0) it.startedAt else n,
+                                title = it.title.ifBlank { shown.title }, followUp = it.followUp.ifBlank { shown.followUp })
+                        }
+                        tracked.removeAll { it.id == job.id }
+                        tracked.add(0, Research.Tracked(job.id, job.topic, n, updateOf = base.orEmpty()))
                         saveTracked()
-                        val job = shown.copy(id = posted.id, startedAt = n)
-                        jobs[posted.id] = job
-                        if (research.mode == ResearchPanel.Mode.BOARD && research.jobId.startsWith("posting-")) research.showBoard(job, n)
+                        jobs[job.id] = job
+                        if (onBoard) research.showBoard(job, n) else postedAs[shown.id] = job
                         nextPoll = 0
                     }
                     else -> {
                         Prefs.researchPending = org.json.JSONObject().put("topic", topic)
-                            .put("update_of", updateOf.orEmpty()).put("parent_topic", parentTopic.orEmpty()).toString()
-                        if (research.mode == ResearchPanel.Mode.BOARD && research.jobId.startsWith("posting-")) closeResearch()
+                            .put("follow_up", followUp.orEmpty()).put("base", base.orEmpty()).toString()
                         val why = when (posted) {
                             Research.Client.Posted.NoService -> Research.NO_SERVICE
-                            is Research.Client.Posted.Refused -> "Nexus turned the research down (${posted.code}${if (posted.why.isBlank()) "" else ": ${posted.why}"}). I've kept the topic; say “try again”."
+                            is Research.Client.Posted.Refused -> Research.refusedLine(posted.code, posted.why) +
+                                if (posted.code == 403 || posted.code == 404) "" else " I've kept it; say “try again”."
                             else -> Research.UNREACHABLE
                         }
-                        main.postDelayed({ showCard("Research", why); voice?.say(why) }, 400)
+                        if (posted is Research.Client.Posted.Refused && posted.code == 404) Prefs.researchPending = ""
+                        if (!onBoard) dropped += shown.id
+                        val say = { showCard("Research", why); voice?.say(why); Unit }
+                        if (onBoard) research.hide { if (panel.visibility != View.VISIBLE) face.presenting = false; main.postDelayed(say, 250) }
+                        else say()
                     }
                 }
+            }
+        }
+    }
+
+    private fun reportTitleFor(id: String): String =
+        jobs[id]?.let { it.report?.title ?: it.title }.orEmpty().ifBlank { research.reportTitle.ifBlank { reportTopic } }
+
+    /** "Stop the research": the running job it names, else the one on the board, else the newest running one. */
+    private fun cancelResearch(about: String) {
+        val running = tracked.filter { !it.told }.mapNotNull { t -> jobs[t.id] ?: Research.Job(t.id, t.topic, Research.State.WORKING, "", 0, 0, null, "") }
+        val onBoard = running.firstOrNull { research.mode == ResearchPanel.Mode.BOARD && it.id == research.jobId }
+        val j = if (about.isBlank()) onBoard ?: running.firstOrNull() else Research.pick(running, about)
+        if (j == null || j.id.startsWith("posting-")) { done("", "Nothing's being researched right now.", 4); return }
+        markTold(j.id)
+        if (research.mode == ResearchPanel.Mode.BOARD && research.jobId == j.id) closeResearch()
+        doneTalking()
+        if (talkCard) dismissCard()
+        researchIo.execute {
+            val ok = Research.Client.cancel(j.id)
+            main.post {
+                val line = if (ok) "Stopped the research on ${Research.shortTopic(j.shown)}."
+                    else "I couldn't reach Nexus to stop it, so it may still finish there."
+                showStatus(line); main.postDelayed({ hideStatus() }, 3500)
             }
         }
     }
@@ -1241,8 +1277,11 @@ class MainActivity : Activity(), SensorEventListener {
                 (known[t.id]?.takeIf { it.state != Research.State.WORKING } ?: Research.Client.get(t.id, t.topic).first ?: known[t.id])
                     ?.let { if (it.startedAt > 0) it else it.copy(startedAt = t.at) }
             }
-            val all = (hub + local).distinctBy { it.id }
-            val j = Research.pick(all, about)
+            // The list leaves reports out; the one we pick gets read in full.
+            val all = (local + hub).distinctBy { it.id }.sortedByDescending { it.startedAt }
+            val picked = Research.pick(all, about)
+            val j = if (picked != null && picked.report == null && picked.state == Research.State.DONE)
+                Research.Client.get(picked.id, picked.topic).first ?: picked else picked
             main.post {
                 if (j == null) { done("Research", "I don't have any research going. Say “research” and a topic.", 6); return@post }
                 jobs[j.id] = j
@@ -1257,7 +1296,7 @@ class MainActivity : Activity(), SensorEventListener {
                         openBoard(j)
                         if (!show) voice?.say(Research.statusLine(j, now()))
                     }
-                    j.state == Research.State.DONE -> done("Research", "The research on ${Research.shortTopic(j.topic)} finished, but the report came back empty.", 6)
+                    j.state == Research.State.DONE -> done("Research", "The research on ${Research.shortTopic(j.shown)} finished, but I couldn't read its report from Nexus.", 6)
                     else -> done("Research", Research.failedLine(j), 6)
                 }
             }
@@ -1293,9 +1332,17 @@ class MainActivity : Activity(), SensorEventListener {
         endSaver()
         face.presenting = true
         engine.glance(if (mirroredX()) -0.9f else 0.9f, 0.2f, now(), 1800)
-        panel.hide { research.showBoard(j, now()) }
+        panel.hide {
+            // The board waits for the answer card to slide off; Nexus may have answered (or refused) in the meantime.
+            if (dropped.remove(j.id)) { face.presenting = false; return@hide }
+            research.showBoard(postedAs.remove(j.id) ?: j, now())
+        }
         nextPoll = 0
     }
+
+    /** A job Nexus named, or a post it refused, while the first board was still on its way up. */
+    private val postedAs = HashMap<String, Research.Job>()
+    private val dropped = HashSet<String>()
 
     private fun openReport(j: Research.Job) {
         val r = j.report ?: return

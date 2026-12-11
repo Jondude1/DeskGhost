@@ -6,11 +6,14 @@ import org.json.JSONObject
 /**
  * Rose-style research at the desk (ATLAS issue 5): ask, watch the work, get a report built to be looked at.
  *
- * DeskGhost has no research engine of its own. It is a second client of the hub's job API on Nexus, the same
- * one Life OS uses (Life-OS issue 2), so a report started here is the same report Life OS shows, and vice versa:
- *  - POST /atlas/research {"topic": "..."} → {"job_id": "..."}
- *  - GET  /atlas/research/{job_id} → state, stage, sources, blocks, report spec, error
- * A follow-up ("what about the quietest one?") posts a new job with "update_of" set to the report's job.
+ * DeskGhost has no research engine of its own. It is a second client of the research service on Nexus that
+ * Life OS uses (Life-OS issue 2, nexus/lifeos_server.py, port 8766), so a report started here is the same report
+ * Life OS shows, and vice versa:
+ *  - POST /research {"topic"} → the new job
+ *  - POST /research {"follow_up", "base": job_id} → a new job that updates that report
+ *  - GET  /research/{job_id} → state, stage, sources, blocks, title, summary, report spec, error
+ *  - GET  /research?limit=n → {"jobs": [...]} (no reports), every surface's jobs
+ *  - POST /research/{job_id}/cancel
  *
  * Everything in this file except [Client] is plain logic, so it's unit-tested.
  */
@@ -32,9 +35,15 @@ object Research {
         val unit: String = "",
         val imageUrl: String? = null,
         val sources: List<Source> = emptyList(),
+        val figures: List<Figure> = emptyList(),
+        /** A chart the hub asked to be drawn as a line rather than bars. */
+        val line: Boolean = false,
     ) {
-        enum class Kind { TEXT, LIST, CHART, IMAGE, SOURCES }
+        enum class Kind { TEXT, LIST, CHART, IMAGE, FIGURES, SOURCES }
     }
+
+    /** One big number on a figures card: "Price" "$129" "the 75% board". */
+    data class Figure(val label: String, val value: String, val note: String = "")
 
     data class Report(val title: String, val summary: String, val blocks: List<Block>) {
         val sources: List<Source> get() = blocks.filter { it.kind == Block.Kind.SOURCES }.flatMap { it.sources }
@@ -51,7 +60,16 @@ object Research {
         val error: String,
         /** When the hub says it started (ms), or 0 if it didn't say. */
         val startedAt: Long = 0,
-    )
+        /** The report's title once planning has named it. */
+        val title: String = "",
+        /** For a follow-up: what Jon asked, and the job whose report it updates. */
+        val followUp: String = "",
+        val base: String = "",
+        val summary: String = "",
+    ) {
+        /** What the board calls it: the follow-up while one runs, else the title or topic. */
+        val shown: String get() = followUp.ifBlank { title.ifBlank { topic } }
+    }
 
     /** The stages the board shows, in order. Unknown stage names still show, just without a step lit. */
     val STAGES = listOf("Planning", "Searching", "Reading", "Building the report", "Done")
@@ -106,10 +124,17 @@ object Research {
             sources = count("sources"),
             blocks = count("blocks"),
             report = report,
-            error = o.optString("error").takeIf { it != "null" }.orEmpty(),
+            error = str(o, "error"),
             startedAt = started,
+            title = plain(str(o, "title")),
+            followUp = str(o, "follow_up"),
+            base = str(o, "base"),
+            summary = plain(str(o, "summary")),
         )
     }
+
+    /** A string field, with JSON null and "null" read as empty. */
+    private fun str(o: JSONObject, k: String): String = if (o.isNull(k)) "" else o.optString(k).takeIf { it != "null" }.orEmpty().trim()
 
     /** A list of jobs: a bare array, or {"jobs": [...]} / {"items": [...]}. */
     fun parseJobs(body: String): List<Job> = try {
@@ -166,10 +191,11 @@ object Research {
             "sources", "source", "links", "citations", "references" ->
                 parseSources(b.optJSONArray("items") ?: b.optJSONArray("sources") ?: b.optJSONArray("links") ?: JSONArray())
                     .takeIf { it.isNotEmpty() }?.let { Block(Block.Kind.SOURCES, title.ifBlank { "Sources" }, sources = it) }
-            "chart", "bar", "bars", "bar_chart", "barchart" -> {
+            "chart", "bar", "bars", "bar_chart", "barchart", "line" -> {
                 val bars = bars(b)
                 if (bars.isEmpty()) (if (text.isBlank()) null else Block(Block.Kind.TEXT, title, text))
-                else Block(Block.Kind.CHART, title, text, bars = bars, unit = b.optString("unit").trim())
+                else Block(Block.Kind.CHART, title, text, bars = bars, unit = b.optString("unit").trim(),
+                    line = b.optString("kind").equals("line", true) || type == "line")
             }
             "image", "images", "picture", "photo" -> {
                 val url = imageUrl(b)
@@ -177,15 +203,15 @@ object Research {
                 else Block(Block.Kind.IMAGE, title, plain(b.optString("caption")).ifBlank { text }, imageUrl = url)
             }
             "numbers", "figures", "stats" -> {
-                val items = numberLines(b.optJSONArray("items"))
-                if (items.isEmpty()) null else Block(Block.Kind.LIST, title.ifBlank { "Figures" }, items = items)
+                val figs = figures(b.optJSONArray("items"))
+                if (figs.isEmpty()) null else Block(Block.Kind.FIGURES, title.ifBlank { "By the numbers" }, figures = figs)
             }
             "list", "key_points", "keypoints", "points", "bullets", "checklist", "highlights", "pros_cons" -> {
                 val items = listLines(b.optJSONArray("items") ?: b.optJSONArray("points") ?: b.optJSONArray("bullets"))
                 if (items.isNotEmpty()) Block(Block.Kind.LIST, title.ifBlank { "Key points" }, items = items)
-                else if (text.isNotBlank()) Block(Block.Kind.TEXT, title, text) else null
+                else if (text.isNotBlank()) bulletsOrText(title.ifBlank { "Key points" }, text) else null
             }
-            else -> if (text.isNotBlank()) Block(Block.Kind.TEXT, title, text)
+            else -> if (text.isNotBlank()) bulletsOrText(title, text)
                 else listLines(b.optJSONArray("items")).takeIf { it.isNotEmpty() }?.let { Block(Block.Kind.LIST, title, items = it) }
         }
     }
@@ -247,17 +273,39 @@ object Research {
         }?.takeIf { it.isNotBlank() }
     }.take(10)
 
-    private fun numberLines(arr: JSONArray?): List<String> = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+    private fun figures(arr: JSONArray?): List<Figure> = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
         val o = arr.optJSONObject(i) ?: return@mapNotNull null
         val label = plain(o.optString("label"))
-        val value = plain(listOf(o.optString("value"), o.optString("unit")).filter { it.isNotBlank() }.joinToString(" "))
-        when {
-            label.isBlank() && value.isBlank() -> null
-            value.isBlank() -> label
-            label.isBlank() -> value
-            else -> "$label: $value"
+        val unit = plain(o.optString("unit"))
+        val raw = plain(o.optString("value"))
+        // "$" and "%" read better stuck to the number; words go after it.
+        val value = when {
+            unit.isBlank() -> raw
+            raw.isBlank() -> ""
+            unit == "$" || unit == "£" || unit == "€" -> unit + raw
+            unit == "%" -> raw + unit
+            else -> "$raw $unit"
         }
-    }.take(10)
+        if (label.isBlank() && value.isBlank()) null else Figure(label, value.ifBlank { "—" }, plain(o.optString("note")))
+    }.take(12)
+
+    /** The service writes key points as a text block of "- " lines; those read best as a list. */
+    private fun bulletsOrText(title: String, text: String): Block {
+        val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        return if (lines.size >= 2 && lines.all { it.startsWith("• ") })
+            Block(Block.Kind.LIST, title.ifBlank { "Key points" }, items = lines.map { it.removePrefix("• ").trim() }.take(12))
+        else Block(Block.Kind.TEXT, title, text)
+    }
+
+    private val CITE = Regex("""\s*\[(\d{1,3}(?:\s*[,–-]\s*\d{1,3})*)]""")
+
+    /** Citation marks ("… [3]", "[1, 4]") out, for speech and the one-line gist. */
+    fun stripCites(s: String): String = s.replace(CITE, "").replace(Regex(" +([.,;:!?])"), "$1").trim()
+
+    /** Where each citation sits in [s]: its range and the numbers it cites, for drawing them small and lit. */
+    fun cites(s: String): List<Pair<IntRange, String>> = CITE.findAll(s).map { m ->
+        m.range to m.groupValues[1].replace(Regex("\\s+"), "")
+    }.toList()
 
     fun hostOf(url: String): String = url.substringAfter("://").substringBefore('/').removePrefix("www.").ifBlank { url }
 
@@ -299,6 +347,8 @@ object Research {
         data class FollowUp(val text: String) : Ask()
         /** "Try again" after Nexus couldn't be reached. */
         object Retry : Ask()
+        /** "Stop the research." [about] may pick which job. */
+        data class Cancel(val about: String) : Ask()
     }
 
     private const val LEAD = """^(?:hey )?(?:atlas[, ]+)?(?:okay[, ]+|ok[, ]+)?(?:please )?(?:can you |could you |would you |will you |i need you to |i want you to |go )?(?:please )?"""
@@ -314,6 +364,7 @@ object Research {
     private val UPDATE = Regex(
         """^(?:atlas[, ]+)?(?:please )?(?:update the report(?: with| on| to include| about)?|add (?:.+) to the report|follow up on the (?:research|report)(?: with)?|dig deeper(?: into| on)?|and also)\s*(.*)$""",
         RegexOption.IGNORE_CASE)
+    private val CANCEL = Regex("""^(?:atlas[, ]+)?(?:please )?(?:stop|cancel|kill|abort|drop|forget)(?: the| my| that| this)?(?: [\w'-]+){0,4}? (?:research|report|job|digging)\b.*$""", RegexOption.IGNORE_CASE)
     private val RETRY = Regex("""^(?:atlas[, ]+)?(?:try (?:it |that )?again|retry|try again now|go ahead and try again)[.!]?$""", RegexOption.IGNORE_CASE)
 
     /** Words that make a follow-up sound like a follow-up (rather than a whole new question). */
@@ -328,6 +379,7 @@ object Research {
         val t = text.trim().trimEnd('.', '!', '?').replace(Regex("\\s+"), " ")
         if (t.isBlank()) return null
         if (canRetry && RETRY.matches(t)) return Ask.Retry
+        if (CANCEL.matches(t)) return Ask.Cancel(aboutWords(t))
         STATUS.find(t)?.let { return Ask.Status(aboutWords(t)) }
         SHOW.find(t)?.let { return Ask.Show(aboutWords(t)) }
         UPDATE.find(t)?.let { m ->
@@ -355,7 +407,8 @@ object Research {
 
     private val STOP = setOf("the", "a", "an", "is", "it", "my", "on", "about", "research", "report", "done", "ready", "show", "me",
         "open", "that", "how", "what", "did", "you", "find", "going", "status", "of", "are", "with", "finished", "back", "atlas", "any",
-        "news", "word", "bring", "up", "pull", "put", "give", "findings", "s", "coming")
+        "news", "word", "bring", "up", "pull", "put", "give", "findings", "s", "coming", "stop", "cancel", "kill", "abort",
+        "drop", "forget", "job", "this", "please", "digging")
 
     /** The words in a status/show ask that might name a topic ("is the keyboard research done" → "keyboard"). */
     fun aboutWords(t: String): String =
@@ -376,8 +429,8 @@ object Research {
     /** The one spoken line when a job lands. */
     fun doneLine(j: Job): String {
         val r = j.report
-        val about = shortTopic(j.topic.ifBlank { r?.title ?: "that" })
-        val gist = r?.summary?.let { firstSentences(it, 1) }.orEmpty()
+        val about = shortTopic(j.topic.ifBlank { r?.title?.ifBlank { null } ?: j.title.ifBlank { "that" } })
+        val gist = r?.summary?.let { firstSentences(stripCites(it), 1) }.orEmpty()
         return if (gist.isBlank()) "Your report on $about is ready." else "Your report on $about is ready. The short version: $gist"
     }
 
@@ -443,50 +496,66 @@ object Research {
 
     // ───────── The line to Nexus ─────────
 
-    /** Blocking calls to the hub's research API. All of them fail soft. */
+    /** What a refusal from the service means, in plain words. */
+    fun refusedLine(code: Int, why: String): String = when {
+        code == 403 -> "Nexus didn't recognise this phone as one of your devices, so it won't take research from it."
+        code == 409 -> "That report is still being written. Ask again once it's done."
+        code == 404 -> "That report isn't on Nexus any more, so I can't update it. Say “research” and the topic to start fresh."
+        why.isNotBlank() && why.length < 120 -> "Nexus turned that down: " + why.trim().let { if (it.endsWith("?") || it.endsWith("!")) it else it.trimEnd('.') + "." }
+        else -> "Nexus turned the research down ($code)."
+    }
+
+    /** Blocking calls to the research service on Nexus. All of them fail soft. */
     object Client {
         sealed class Posted {
-            data class Ok(val id: String) : Posted()
+            data class Ok(val id: String, val job: Job?) : Posted()
             /** Nexus or the tailnet can't be reached. */
             object Unreachable : Posted()
-            /** Nexus answered, but has no research route (404/405) yet. */
+            /** Nexus answered, but the research service isn't there. */
             object NoService : Posted()
             data class Refused(val code: Int, val why: String) : Posted()
         }
 
-        fun start(topic: String, updateOf: String? = null, parentTopic: String? = null): Posted {
-            val body = JSONObject().put("topic", topic).put("from", "desk")
-            if (!updateOf.isNullOrBlank()) body.put("update_of", updateOf)
-            if (!parentTopic.isNullOrBlank()) body.put("parent_topic", parentTopic)
-            val r = Net.postJson("$OBELISK_HUB/atlas/research", body.toString(), timeoutMs = 15_000, connectMs = 4000)
+        /** A new job on [topic], or, with [base], a follow-up that updates that job's report. */
+        fun start(topic: String, followUp: String? = null, base: String? = null): Posted {
+            val body = JSONObject()
+            if (!base.isNullOrBlank() && !followUp.isNullOrBlank()) body.put("follow_up", followUp).put("base", base)
+            if (topic.isNotBlank()) body.put("topic", topic)
+            val r = Net.postJson("$LIFEOS_SERVICE/research", body.toString(), timeoutMs = 15_000, connectMs = 4000)
+            val why = detail(r.body)
             return when {
                 r.code < 0 -> Posted.Unreachable
-                r.code == 404 || r.code == 405 -> Posted.NoService
-                r.code !in 200..299 -> Posted.Refused(r.code, detail(r.body))
+                // A missing route answers FastAPI's own "Not Found"; a missing report says so in words.
+                (r.code == 404 && (why.isBlank() || why == "Not Found")) || r.code == 405 -> Posted.NoService
+                r.code !in 200..299 -> Posted.Refused(r.code, why)
                 else -> try {
                     val o = JSONObject(r.body)
-                    val id = o.optString("job_id").ifBlank { o.optString("id") }
-                    if (id.isBlank()) Posted.Refused(r.code, "no job id") else Posted.Ok(id)
-                } catch (_: Exception) { Posted.Refused(r.code, "unreadable answer") }
+                    val job = parseJob(o, fallbackTopic = topic)
+                    if (job == null) Posted.Refused(r.code, "no job id") else Posted.Ok(job.id, job)
+                } catch (_: Exception) { Posted.Refused(r.code, "an answer I couldn't read") }
             }
         }
 
         /** The job's current state; null if it couldn't be read. [gone] is set when Nexus says there is no such job. */
         fun get(id: String, topic: String = ""): Pair<Job?, Boolean> {
-            val r = Net.get("$OBELISK_HUB/atlas/research/$id", timeoutMs = 10_000, connectMs = 4000)
-            if (r.code == 404) return null to true
+            val r = Net.get("$LIFEOS_SERVICE/research/$id", timeoutMs = 10_000, connectMs = 4000)
+            if (r.code == 404 && detail(r.body) != "Not Found") return null to true
             if (r.code !in 200..299) return null to false
             return try { parseJob(JSONObject(r.body), id, topic) to false } catch (_: Exception) { null to false }
         }
 
-        /** Recent jobs from every surface (Life OS too), if the hub lists them; empty if it doesn't. */
+        /** Recent jobs from every surface (Life OS too), newest first, without their reports. */
         fun recent(): List<Job> {
-            val r = Net.get("$OBELISK_HUB/atlas/research?limit=10", timeoutMs = 8000, connectMs = 3000)
+            val r = Net.get("$LIFEOS_SERVICE/research?limit=12", timeoutMs = 8000, connectMs = 3000)
             return if (r.code in 200..299) parseJobs(r.body) else emptyList()
         }
 
+        /** Stops a running job. True if Nexus took it. */
+        fun cancel(id: String): Boolean =
+            Net.postJson("$LIFEOS_SERVICE/research/$id/cancel", "{}", timeoutMs = 8000, connectMs = 3000).code in 200..299
+
         private fun detail(body: String): String = try {
-            JSONObject(body).let { it.optString("detail").ifBlank { it.optString("error") } }
-        } catch (_: Exception) { "" }.take(100)
+            JSONObject(body).let { o -> if (o.isNull("detail")) o.optString("error") else o.optString("detail") }
+        } catch (_: Exception) { "" }.take(160)
     }
 }
