@@ -2,6 +2,7 @@ name: Build and release
 on:
   push:
     branches: [main]
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: write
@@ -23,13 +24,16 @@ jobs:
         run: gradle testReleaseUnitTest --no-daemon --stacktrace
       - name: Build
         run: gradle assembleRelease --no-daemon --stacktrace
+      # Pull requests only build and test; a release (and the in-app update) comes from main.
       - name: Name APK
+        if: github.event_name != 'pull_request'
         id: apk
         run: |
           ver="$(grep major version.properties | cut -d= -f2).$(grep minor version.properties | cut -d= -f2).${{ github.run_number }}"
           cp app/build/outputs/apk/release/app-release.apk "DeskGhost-v$ver.apk"
           echo "ver=$ver" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
+        if: github.event_name != 'pull_request'
         with:
           tag_name: v${{ steps.apk.outputs.ver }}
           name: DeskGhost v${{ steps.apk.outputs.ver }}

@@ -55,6 +55,11 @@ object Prefs {
     /** Backup: an Anthropic API key, pasted once on the device (never in the repo), for when Athena can't be reached. */
     var claudeKey: String get() = str("claude_key"); set(v) = put("claude_key", v)
 
+    /** Research jobs this desk is keeping an eye on (see Research.Tracked), newest first. */
+    var researchJobs: String get() = str("research_jobs", "[]"); set(v) = put("research_jobs", v)
+    /** A research topic kept because Nexus couldn't be reached, for "try again". */
+    var researchPending: String get() = str("research_pending"); set(v) = put("research_pending", v)
+
     var lastMorningCard: String
         get() = sp.getString("last_morning", "") ?: ""
         set(v) { sp.edit().putString("last_morning", v).apply() }
