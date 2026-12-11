@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -39,6 +40,19 @@ class MainActivity : Activity(), SensorEventListener {
     private lateinit var face: FaceView
     private lateinit var root: FrameLayout
     private lateinit var panel: CardPanel
+    /** The research board and its report (ATLAS issue 5), in the same slot as a card. */
+    private lateinit var research: ResearchPanel
+    /** Research calls to Nexus, kept off [work] so a long answer never holds up a poll. */
+    private val researchIo = Executors.newSingleThreadExecutor()
+    private var tracked = mutableListOf<Research.Tracked>()
+    /** The latest state of each job the desk is watching. */
+    private val jobs = HashMap<String, Research.Job>()
+    /** The report Jon is looking at (or just put away), so "what about…" updates it. */
+    private var reportJob = ""
+    private var reportTopic = ""
+    private var reportSeenAt = 0L
+    private var researchPolling = false
+    private var nextPoll = 0L
     private lateinit var status: TextView
     private lateinit var holo: HologramView
     private lateinit var hmodel: HoloModelView
@@ -100,6 +114,7 @@ class MainActivity : Activity(), SensorEventListener {
         voice = Voice(this)
         reminders = Reminders.load(Prefs.reminders)
         day = DayLog.parse(Prefs.dayLog)
+        tracked = Research.loadTracked(Prefs.researchJobs)
         val missing = wanted().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
         main.post(dayLoop)
@@ -124,11 +139,23 @@ class MainActivity : Activity(), SensorEventListener {
         root.addView(saver, FrameLayout.LayoutParams(-1, -1))
         root.addView(face, FrameLayout.LayoutParams(-1, -1))
         face.setOnLongClickListener { if (!takeKeyFromClipboard()) showInfo(); true }
-        face.setOnClickListener { lastInteraction = now(); if (endSaver()) return@setOnClickListener; if (panel.visibility == View.VISIBLE) dismissCard() else engine.perform(Trick.BOUNCE, now()) }
+        face.setOnClickListener {
+            lastInteraction = now(); if (endSaver()) return@setOnClickListener
+            when {
+                research.showing -> snapResearch()
+                panel.visibility == View.VISIBLE -> dismissCard()
+                else -> engine.perform(Trick.BOUNCE, now())
+            }
+        }
 
         panel = CardPanel(this)
         panel.setOnClickListener { dismissCard() }
         root.addView(panel, FrameLayout.LayoutParams(0, -1))
+        research = ResearchPanel(this)
+        research.onOpen = { url -> openLink(url) }
+        research.onActivity = { lastInteraction = now(); reportSeenAt = now() }
+        research.loadImage = { url, done -> researchIo.execute { val b = Net.bitmap(url); main.post { done(b) } } }
+        root.addView(research, FrameLayout.LayoutParams(0, -1))
 
         // A small, quiet line for live status ("listening…", what it heard). Big cards are for answers.
         status = TextView(this).apply {
@@ -156,6 +183,12 @@ class MainActivity : Activity(), SensorEventListener {
             lp.setMargins(dp(10), dp(10), dp(10), dp(10))
             panel.layoutParams = lp
         }
+        val rp = research.layoutParams as FrameLayout.LayoutParams
+        if (rp.width != want || rp.gravity != g) {
+            rp.width = want; rp.gravity = g
+            rp.setMargins(dp(10), dp(10), dp(10), dp(10))
+            research.layoutParams = rp
+        }
     }
 
     private fun mirroredX() = Prefs.mirror == 1 || Prefs.mirror == 2
@@ -165,7 +198,7 @@ class MainActivity : Activity(), SensorEventListener {
         val m = Prefs.mirror
         root.scaleY = if (m == 0 || m == 2) -1f else 1f
         root.scaleX = if (m == 1 || m == 2) -1f else 1f
-        face.mirroredX = mirroredX(); panel.mirroredX = mirroredX()
+        face.mirroredX = mirroredX(); panel.mirroredX = mirroredX(); research.mirroredX = mirroredX()
         layoutPanel()
     }
 
@@ -176,6 +209,8 @@ class MainActivity : Activity(), SensorEventListener {
     /** Present a card: the eyes glance over, shrink and step aside, then the card slides in from the right. */
     private fun present(c: Card) {
         endSaver()
+        // A card needs the slot: the research board steps aside (the job keeps running on Nexus).
+        if (research.showing) { if (research.mode == ResearchPanel.Mode.REPORT) reportSeenAt = now(); research.hideNow() }
         if (talkCard && panel.visibility == View.VISIBLE) {
             talkCard = false
             panel.update(c)
@@ -249,6 +284,7 @@ class MainActivity : Activity(), SensorEventListener {
         sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         sm.getDefaultSensor(Sensor.TYPE_LIGHT)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
         checkUpdate(force = false, announce = false)
+        nextPoll = 0 // catch up on any research that finished while it was paused
     }
 
     // ───────── Bumps and lights ─────────
@@ -445,6 +481,7 @@ class MainActivity : Activity(), SensorEventListener {
     private val dayLoop = object : Runnable {
         override fun run() {
             tickDay()
+            tickResearch(now())
             main.postDelayed(this, 1000)
         }
     }
@@ -611,7 +648,7 @@ class MainActivity : Activity(), SensorEventListener {
      * 30 minutes before it hands over to a different one; while Jon's away, a session ends in a doze.
      */
     private fun tickSaver(n: Long, t: LocalDateTime, p: DayPhase, drowsy: Boolean) {
-        val busy = panel.visibility == View.VISIBLE || holo.visibility == View.VISIBLE || hmodel.visibility == View.VISIBLE || engine.busy != null ||
+        val busy = panel.visibility == View.VISIBLE || research.showing || holo.visibility == View.VISIBLE || hmodel.visibility == View.VISIBLE || engine.busy != null ||
             status.visibility == View.VISIBLE || momentBusy || p != DayPhase.AWAKE
         if (busy) { lastBusy = n; if (saver.active) endSaver(); return }
         if (saver.active) {
@@ -732,6 +769,7 @@ class MainActivity : Activity(), SensorEventListener {
             endSaver() -> { engine.notice(n); return }
             holo.visibility == View.VISIBLE -> { voice?.stop(); holo.close(); return }
             hmodel.visibility == View.VISIBLE -> { voice?.stop(); hmodel.close(); return }
+            research.showing && panel.visibility != View.VISIBLE -> { voice?.stop(); snapResearch(); return }
             reminders.any { it.fired } -> {
                 reminders.removeAll { it.fired }; saveReminders()
                 voice?.stop(); if (panel.visibility == View.VISIBLE) dismissCard()
@@ -815,7 +853,7 @@ class MainActivity : Activity(), SensorEventListener {
     /** Fine to pipe up right now? Awake, Jon around, nothing else going on, not told to hush. */
     private fun canPipeUp(n: Long) =
         engine.phase == DayPhase.AWAKE && !engine.dozing && !lightsOut && n >= hushUntil &&
-            engine.busy == null && panel.visibility != View.VISIBLE && !inFollowUp && !momentBusy &&
+            engine.busy == null && panel.visibility != View.VISIBLE && !research.showing && !inFollowUp && !momentBusy &&
             presence.state != PresenceTracker.State.AWAY &&
             !(presence.state == PresenceTracker.State.UNKNOWN && sound.roomEmpty) &&
             reminders.none { it.fired }
@@ -956,6 +994,7 @@ class MainActivity : Activity(), SensorEventListener {
         // The eyes step aside right away and a big listening card comes in; it becomes the answer.
         main.removeCallbacks(dismissRunnable)
         queue.clear()
+        if (research.showing) { if (research.mode == ResearchPanel.Mode.REPORT) reportSeenAt = n; research.hideNow() }
         if (panel.visibility == View.VISIBLE) panel.update(Card("Listening", "Ask anything…"))
         else { engine.glance(if (mirroredX()) -0.9f else 0.9f, 0f, n, 900); face.presenting = true; main.postDelayed({ panel.show(Card("Listening", "Ask anything…")) }, 200) }
         talkCard = true
@@ -1017,6 +1056,7 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     private fun handle(text: String) {
+        Research.classify(text, reportOpen(), Prefs.researchPending.isNotBlank())?.let { onResearch(it, text); return }
         engine.busy = Mood.THINKING
         if (talkCard) panel.update(Card("Thinking…", "“$text”"))
         lastAsked = text
@@ -1123,6 +1163,264 @@ class MainActivity : Activity(), SensorEventListener {
             panel.update(Card(title, body)); main.removeCallbacks(dismissRunnable); main.postDelayed(dismissRunnable, 3500); talkCard = false
         } else if (title.isBlank() && body.length < 40) { showStatus(body); main.postDelayed({ hideStatus() }, 3000) }
         else showCard(title, body)
+    }
+
+    // ───────── Research (ATLAS issue 5: ask, watch the work, get a report you can look at) ─────────
+
+    /** True while Jon is looking at a report, or put it away in the last two minutes: a question then updates it. */
+    private fun reportOpen() =
+        research.mode == ResearchPanel.Mode.REPORT || (reportJob.isNotBlank() && now() - reportSeenAt < 2 * 60_000)
+
+    private fun onResearch(ask: Research.Ask, text: String) {
+        lastInteraction = now()
+        checkIn = null
+        planner.holdOff(now(), 6, 12)
+        Hub.logAsync("Jon", text)
+        when (ask) {
+            is Research.Ask.Start -> startResearch(ask.topic)
+            is Research.Ask.FollowUp -> startResearch(ask.text, updateOf = reportJob, parentTopic = reportTopic)
+            Research.Ask.Retry -> {
+                val p = try { org.json.JSONObject(Prefs.researchPending) } catch (_: Exception) { null }
+                Prefs.researchPending = ""
+                val topic = p?.optString("topic").orEmpty()
+                if (topic.isBlank()) done("", "There's nothing waiting to try again.", 4)
+                else startResearch(topic, p?.optString("update_of")?.ifBlank { null }, p?.optString("parent_topic")?.ifBlank { null })
+            }
+            is Research.Ask.Status -> answerResearch(ask.about, show = false)
+            is Research.Ask.Show -> answerResearch(ask.about, show = true)
+        }
+    }
+
+    /** Post a job and put the board up right away; the eyes watch it work. Silent: the board is the confirmation. */
+    private fun startResearch(topic: String, updateOf: String? = null, parentTopic: String? = null) {
+        val n = now()
+        val update = !updateOf.isNullOrBlank()
+        val shown = Research.Job("", if (update) "${parentTopic ?: reportTopic}: $topic" else topic,
+            Research.State.WORKING, "Planning", 0, 0, null, "")
+        openBoard(shown.copy(id = "posting-$n"))
+        Hub.logAsync("Atlas", if (update) "Updating the research on ${parentTopic ?: "the report"}: $topic" else "Researching: $topic")
+        researchIo.execute {
+            val posted = Research.Client.start(topic, updateOf, parentTopic)
+            main.post {
+                when (posted) {
+                    is Research.Client.Posted.Ok -> {
+                        Prefs.researchPending = ""
+                        tracked.removeAll { it.id == posted.id }
+                        tracked.add(0, Research.Tracked(posted.id, shown.topic, n, updateOf = updateOf.orEmpty()))
+                        saveTracked()
+                        val job = shown.copy(id = posted.id, startedAt = n)
+                        jobs[posted.id] = job
+                        if (research.mode == ResearchPanel.Mode.BOARD && research.jobId.startsWith("posting-")) research.showBoard(job, n)
+                        nextPoll = 0
+                    }
+                    else -> {
+                        Prefs.researchPending = org.json.JSONObject().put("topic", topic)
+                            .put("update_of", updateOf.orEmpty()).put("parent_topic", parentTopic.orEmpty()).toString()
+                        if (research.mode == ResearchPanel.Mode.BOARD && research.jobId.startsWith("posting-")) closeResearch()
+                        val why = when (posted) {
+                            Research.Client.Posted.NoService -> Research.NO_SERVICE
+                            is Research.Client.Posted.Refused -> "Nexus turned the research down (${posted.code}${if (posted.why.isBlank()) "" else ": ${posted.why}"}). I've kept the topic; say “try again”."
+                            else -> Research.UNREACHABLE
+                        }
+                        main.postDelayed({ showCard("Research", why); voice?.say(why) }, 400)
+                    }
+                }
+            }
+        }
+    }
+
+    /** "Is it done?" / "show me the report": from the job's own state, including jobs Life OS started. */
+    private fun answerResearch(about: String, show: Boolean) {
+        engine.busy = Mood.THINKING
+        if (talkCard) panel.update(Card("Checking…", "Looking at the research on Nexus."))
+        val mine = tracked.take(6).toList()
+        val known = HashMap(jobs)
+        researchIo.execute {
+            val hub = Research.Client.recent()
+            val local = mine.mapNotNull { t ->
+                (known[t.id]?.takeIf { it.state != Research.State.WORKING } ?: Research.Client.get(t.id, t.topic).first ?: known[t.id])
+                    ?.let { if (it.startedAt > 0) it else it.copy(startedAt = t.at) }
+            }
+            val all = (hub + local).distinctBy { it.id }
+            val j = Research.pick(all, about)
+            main.post {
+                if (j == null) { done("Research", "I don't have any research going. Say “research” and a topic.", 6); return@post }
+                jobs[j.id] = j
+                when {
+                    j.state == Research.State.DONE && j.report != null -> {
+                        watch(j, told = true)
+                        openReport(j)
+                        if (!show) voice?.say(Research.statusLine(j, now()))
+                    }
+                    j.state == Research.State.WORKING -> {
+                        watch(j, told = false)
+                        openBoard(j)
+                        if (!show) voice?.say(Research.statusLine(j, now()))
+                    }
+                    j.state == Research.State.DONE -> done("Research", "The research on ${Research.shortTopic(j.topic)} finished, but the report came back empty.", 6)
+                    else -> done("Research", Research.failedLine(j), 6)
+                }
+            }
+        }
+    }
+
+    /** Keep an eye on [j] so the desk tells Jon when it lands. */
+    private fun watch(j: Research.Job, told: Boolean) {
+        val i = tracked.indexOfFirst { it.id == j.id }
+        if (i >= 0) { if (told && !tracked[i].told) tracked[i] = tracked[i].copy(told = true) }
+        else tracked.add(0, Research.Tracked(j.id, j.topic, if (j.startedAt > 0) j.startedAt else now(), told))
+        saveTracked()
+    }
+
+    private fun saveTracked() {
+        // Forget finished ones after a day.
+        val cutoff = now() - 24 * 60 * 60_000L
+        tracked.removeAll { it.told && it.at < cutoff }
+        Prefs.researchJobs = Research.saveTracked(tracked)
+    }
+
+    private fun markTold(id: String) {
+        val i = tracked.indexOfFirst { it.id == id }
+        if (i >= 0 && !tracked[i].told) { tracked[i] = tracked[i].copy(told = true); saveTracked() }
+    }
+
+    /** The listening card (if any) makes way, then the board comes in. */
+    private fun openBoard(j: Research.Job) {
+        talkCard = false
+        main.removeCallbacks(dismissRunnable); queue.clear()
+        hideStatus()
+        doneTalking()
+        endSaver()
+        face.presenting = true
+        engine.glance(if (mirroredX()) -0.9f else 0.9f, 0.2f, now(), 1800)
+        panel.hide { research.showBoard(j, now()) }
+        nextPoll = 0
+    }
+
+    private fun openReport(j: Research.Job) {
+        val r = j.report ?: return
+        talkCard = false
+        main.removeCallbacks(dismissRunnable); queue.clear()
+        hideStatus()
+        doneTalking()
+        endSaver()
+        reportJob = j.id; reportTopic = j.topic.ifBlank { r.title }; reportSeenAt = now()
+        face.presenting = true
+        engine.glance(if (mirroredX()) -0.9f else 0.9f, 0f, now(), 1500)
+        panel.hide { research.showReport(j.id, r) }
+    }
+
+    /** One snap (or a tap on the eyes): put the board away, or move to the next report card and close after the last. */
+    private fun snapResearch() {
+        lastInteraction = now()
+        when (research.mode) {
+            ResearchPanel.Mode.BOARD -> closeResearch()
+            ResearchPanel.Mode.REPORT -> { reportSeenAt = now(); if (!research.next()) closeResearch() }
+            ResearchPanel.Mode.NONE -> {}
+        }
+    }
+
+    private fun closeResearch() {
+        if (research.mode == ResearchPanel.Mode.REPORT) reportSeenAt = now()
+        research.hide {
+            if (panel.visibility != View.VISIBLE) { face.presenting = false; engine.glance(0f, 0f, now(), 1500) }
+        }
+    }
+
+    private fun openLink(url: String) {
+        lastInteraction = now(); reportSeenAt = now()
+        try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        catch (_: Exception) { showCard("Sources", "I couldn't open that link on this phone.") }
+    }
+
+    /** Every second: the board's clock, polling the jobs it's watching, and letting an unread report rest after a while. */
+    private fun tickResearch(n: Long) {
+        research.tick(n)
+        if (research.mode == ResearchPanel.Mode.REPORT && n - maxOf(reportSeenAt, lastInteraction) > 3 * 60_000) closeResearch()
+        val open = tracked.filter { !it.told }
+        if (open.isEmpty() || researchPolling || n < nextPoll) return
+        researchPolling = true
+        val batch = open.take(4)
+        researchIo.execute {
+            val results = batch.map { t -> t to Research.Client.get(t.id, t.topic) }
+            main.post {
+                researchPolling = false
+                // Quick while Jon's watching the board, slow otherwise; just enough to know when it lands.
+                nextPoll = now() + if (research.mode == ResearchPanel.Mode.BOARD) 2500 else 15_000
+                results.forEach { (t, r) ->
+                    val (job, gone) = r
+                    when {
+                        gone -> markTold(t.id)
+                        job != null -> onJob(job.let { if (it.startedAt > 0) it else it.copy(startedAt = t.at) })
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onJob(j: Research.Job) {
+        val before = jobs[j.id]
+        jobs[j.id] = j
+        val watching = research.mode == ResearchPanel.Mode.BOARD && research.jobId == j.id
+        if (watching) {
+            research.updateBoard(j)
+            // A presence, not a progress bar: the eyes keep checking on the work as it moves.
+            val n = now()
+            if (before != null && j.stage != before.stage) engine.notice(n)
+            else if (before != null && (j.sources > before.sources || j.blocks > before.blocks))
+                engine.glance(if (mirroredX()) -0.9f else 0.9f, (Math.random().toFloat() - 0.5f) * 0.6f, n, 1200)
+        }
+        when (j.state) {
+            Research.State.WORKING -> {}
+            Research.State.DONE -> landed(j, watching)
+            Research.State.FAILED, Research.State.CANCELLED -> {
+                if (tracked.firstOrNull { it.id == j.id }?.told == true) return
+                markTold(j.id)
+                Hub.logAsync("Atlas", Research.failedLine(j))
+                if (watching) research.hideNow()
+                showCard("Research", Research.failedLine(j))
+                sayWhenFree(Research.failedLine(j))
+            }
+        }
+    }
+
+    /** The job finished: the board becomes the report (or the report comes up if the slot's free), and one line in his ear. */
+    private fun landed(j: Research.Job, watching: Boolean) {
+        if (tracked.firstOrNull { it.id == j.id }?.told == true) return
+        markTold(j.id)
+        val r = j.report
+        if (r == null) {
+            if (watching) research.hideNow()
+            showCard("Research", "The research on ${Research.shortTopic(j.topic)} finished, but the report came back empty.")
+            return
+        }
+        Hub.logAsync("Atlas", "Research report ready: ${r.title}" + if (r.summary.isBlank()) "" else ". ${Research.firstSentences(r.summary, 2)}")
+        val n = now()
+        val free = panel.visibility != View.VISIBLE && engine.busy == null && holo.visibility != View.VISIBLE &&
+            hmodel.visibility != View.VISIBLE && !inFollowUp
+        when {
+            watching || (free && !research.showing) -> {
+                reportJob = j.id; reportTopic = j.topic.ifBlank { r.title }; reportSeenAt = n
+                endSaver()
+                face.presenting = true
+                research.showReport(j.id, r)
+                engine.cheer(n)
+            }
+            else -> {
+                reportJob = j.id; reportTopic = j.topic.ifBlank { r.title }; reportSeenAt = n
+                present(Card("Report ready", "${r.title}\n\nSay “Atlas, show me the report” when you want it."))
+            }
+        }
+        sayWhenFree(Research.doneLine(j))
+    }
+
+    /** One spoken line, but never over the top of something it's already saying. */
+    private fun sayWhenFree(line: String, tries: Int = 6) {
+        if (voice?.speaking == true || engine.busy == Mood.LISTENING) {
+            if (tries > 0) main.postDelayed({ sayWhenFree(line, tries - 1) }, 5000)
+            return
+        }
+        voice?.say(line)
     }
 
     // ───────── Updates ─────────
